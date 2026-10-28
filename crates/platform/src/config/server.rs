@@ -7,10 +7,10 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use super::{NonZeroDuration, root::Validate};
+use cfg::{NonZeroDuration, Validate};
 
 #[derive(Error, Debug, PartialEq, Eq)]
-pub(super) enum ServerConfigError {
+pub enum ServerConfigError {
     #[error(
         "SERVER_MAX_FRAME_KIB ({frame_kib}) must not exceed SERVER_MAX_MESSAGE_KIB ({message_kib})"
     )]
@@ -44,31 +44,35 @@ pub struct ServerConfig {
     /// How long a client gets to complete the WebSocket upgrade.
     #[serde(
         rename = "handshake_timeout_secs",
-        deserialize_with = "super::utils::deserialize_secs"
+        deserialize_with = "cfg::deserialize_secs"
     )]
     handshake_timeout: NonZeroDuration, // SERVER_HANDSHAKE_TIMEOUT_SECS
+
+    /// How long a client gets to send its `auth` message once the connection is open.
+    #[serde(
+        rename = "waiting_room_timeout_secs",
+        deserialize_with = "cfg::deserialize_secs"
+    )]
+    waiting_room_timeout: NonZeroDuration, // SERVER_WAITING_ROOM_TIMEOUT_SECS
 
     /// How long a single send may stall before the peer is considered not reading.
     #[serde(
         rename = "send_timeout_secs",
-        deserialize_with = "super::utils::deserialize_secs"
+        deserialize_with = "cfg::deserialize_secs"
     )]
     send_timeout: NonZeroDuration, // SERVER_SEND_TIMEOUT_SECS
 
     /// How long the close frame gets on shutdown before the socket is just dropped.
     #[serde(
         rename = "close_timeout_secs",
-        deserialize_with = "super::utils::deserialize_secs"
+        deserialize_with = "cfg::deserialize_secs"
     )]
     close_timeout: NonZeroDuration, // SERVER_CLOSE_TIMEOUT_SECS
 
     /// Largest single frame a client may send.
     /// Checked against the frame header, before the payload is read.
     /// Never greater than `max_message_bytes`.
-    #[serde(
-        rename = "max_frame_kib",
-        deserialize_with = "super::utils::deserialize_kib"
-    )]
+    #[serde(rename = "max_frame_kib", deserialize_with = "cfg::deserialize_kib")]
     max_frame_bytes: NonZeroUsize, // SERVER_MAX_FRAME_KIB
 
     /// Largest message a client may send once all its frames are put back together.
@@ -89,10 +93,7 @@ pub struct ServerConfig {
     ///
     /// Browsers send each message as a single frame,
     /// so for them the two limits are usually the same size.
-    #[serde(
-        rename = "max_message_kib",
-        deserialize_with = "super::utils::deserialize_kib"
-    )]
+    #[serde(rename = "max_message_kib", deserialize_with = "cfg::deserialize_kib")]
     max_message_bytes: NonZeroUsize, // SERVER_MAX_MESSAGE_KIB
 
     /// Most connections a node holds at once.
@@ -101,7 +102,7 @@ pub struct ServerConfig {
     /// The connection liveness probe send interval.
     #[serde(
         rename = "ping_interval_secs",
-        deserialize_with = "super::utils::deserialize_secs"
+        deserialize_with = "cfg::deserialize_secs"
     )]
     ping_interval: NonZeroDuration, // SERVER_PING_INTERVAL_SECS
 
@@ -109,7 +110,7 @@ pub struct ServerConfig {
     /// More than twice `ping_interval`, so one lost pong doesn't drop a live client.
     #[serde(
         rename = "peer_timeout_secs",
-        deserialize_with = "super::utils::deserialize_secs"
+        deserialize_with = "cfg::deserialize_secs"
     )]
     peer_timeout: NonZeroDuration, // SERVER_PEER_TIMEOUT_SECS
 
@@ -133,6 +134,10 @@ impl ServerConfig {
 
     pub const fn handshake_timeout(&self) -> Duration {
         self.handshake_timeout.get()
+    }
+
+    pub const fn waiting_room_timeout(&self) -> Duration {
+        self.waiting_room_timeout.get()
     }
 
     pub const fn send_timeout(&self) -> Duration {
@@ -232,10 +237,10 @@ mod tests {
     use std::{net::SocketAddr, time::Duration};
 
     use super::{ServerConfig, ServerConfigError};
-    use crate::{config::root::load_config, test_env::with_test_env};
+    use cfg::load_config;
 
     fn create_config(overrides: &[(&str, &str)]) -> anyhow::Result<ServerConfig> {
-        with_test_env(overrides, || load_config("SERVER"))
+        testkit::with_test_env!(overrides, || load_config("SERVER"))
     }
 
     #[test]
@@ -263,6 +268,7 @@ mod tests {
     fn reads_timeouts_from_secs_vars() {
         let config = create_config(&[
             ("SERVER_HANDSHAKE_TIMEOUT_SECS", "10"),
+            ("SERVER_WAITING_ROOM_TIMEOUT_SECS", "5"),
             ("SERVER_SEND_TIMEOUT_SECS", "0.25"),
             ("SERVER_CLOSE_TIMEOUT_SECS", "0.001"),
             ("SERVER_PING_INTERVAL_SECS", "0.1"),
@@ -271,6 +277,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.handshake_timeout(), Duration::from_secs(10));
+        assert_eq!(config.waiting_room_timeout(), Duration::from_secs(5));
         assert_eq!(config.send_timeout(), Duration::from_millis(250));
         assert_eq!(config.close_timeout(), Duration::from_millis(1));
         assert_eq!(config.ping_interval(), Duration::from_millis(100));
@@ -281,6 +288,7 @@ mod tests {
     fn rejects_timeouts_that_are_not_a_duration() {
         for var in [
             "SERVER_HANDSHAKE_TIMEOUT_SECS",
+            "SERVER_WAITING_ROOM_TIMEOUT_SECS",
             "SERVER_SEND_TIMEOUT_SECS",
             "SERVER_CLOSE_TIMEOUT_SECS",
             "SERVER_PING_INTERVAL_SECS",
@@ -338,7 +346,7 @@ mod tests {
 
     #[test]
     fn requires_max_connections() {
-        let result = with_test_env(&[], || {
+        let result = testkit::with_test_env!(&[], || {
             temp_env::with_var_unset("SERVER_MAX_CONNECTIONS", || {
                 load_config::<ServerConfig>("SERVER")
             })
@@ -380,7 +388,7 @@ mod tests {
     #[test]
     fn requires_message_rate() {
         for var in ["SERVER_MAX_MESSAGE_BURST", "SERVER_MAX_MESSAGES_PER_SEC"] {
-            let result = with_test_env(&[], || {
+            let result = testkit::with_test_env!(&[], || {
                 temp_env::with_var_unset(var, || load_config::<ServerConfig>("SERVER"))
             });
 

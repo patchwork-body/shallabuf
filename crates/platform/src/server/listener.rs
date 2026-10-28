@@ -10,8 +10,9 @@ use tokio::{net::TcpListener, sync::Semaphore};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::{
+    auth::jwks::Keyring,
     config::ServerConfig,
-    server::connection::{handle_connection, reject_connection},
+    server::{connection::handle_connection, transport::reject_connection},
 };
 
 #[derive(Debug)]
@@ -44,6 +45,7 @@ impl WsServer {
     ///   client-side abort or a known-recoverable resource/network condition;
     pub async fn run(
         self,
+        keyring: &Keyring,
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         let slots = Arc::new(Semaphore::new(self.config.max_connections()));
@@ -103,12 +105,19 @@ impl WsServer {
                 continue;
             };
 
+            let mut keyring_clone = keyring.clone();
+
             tracker.spawn(
                 async move {
                     let _permit = permit;
 
-                    if let Err(e) =
-                        handle_connection(stream, self.config, shutdown_token_clone).await
+                    if let Err(e) = handle_connection(
+                        stream,
+                        self.config,
+                        &mut keyring_clone,
+                        shutdown_token_clone,
+                    )
+                    .await
                     {
                         debug!(%addr, "connection ended with error: {e:#}");
                     }

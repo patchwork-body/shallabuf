@@ -1,10 +1,8 @@
 use anyhow::Context;
+use bootstrap::shutdown_listener;
 use dotenvy::dotenv;
-use platform::{
-    config::Config,
-    server::WsServer,
-    telemetry::{install_panic_hook, setup_logging, shutdown_listener},
-};
+use platform::{auth::jwks, config::Config, server::WsServer};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 #[tokio::main]
@@ -15,8 +13,7 @@ async fn main() -> anyhow::Result<()> {
         return Err(e).context("loading .env");
     }
 
-    let _log_guard = setup_logging()?;
-    install_panic_hook();
+    let _log_guard = bootstrap::init()?;
     info!(version = env!("CARGO_PKG_VERSION"), "starting");
 
     run().await.inspect_err(|e| error!("exiting: {e:#}"))
@@ -26,15 +23,35 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// Returns an error if:
 /// - the config can't be loaded;
+/// - the JWKS can't be fetched from the auth service;
 /// - the server fails to start;
 /// - the server encounters a fatal error while running;
 async fn run() -> anyhow::Result<()> {
     let config: &'static Config = Box::leak(Box::new(Config::from_env()?));
-    let shutdown_token = tokio_util::sync::CancellationToken::new();
+
+    let jwks_client =
+        jwks::Client::new(config.auth.jwks_url().clone()).context("building the JWKS client")?;
+
+    let jwks = jwks_client.fetch().await.context("fetching the JWKS")?;
+
+    info!(keys = jwks.keys.len(), max_age = ?jwks.max_age, "fetched the JWKS");
+
+    let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
+    let keyring = refresh_loop.keyring();
+
+    let shutdown_token = CancellationToken::new();
     let shutdown = shutdown_listener(shutdown_token.clone())?;
     let server = WsServer::bind(&config.server).await?;
 
-    let ((), result) = tokio::join!(shutdown, server.run(shutdown_token));
+    let ((), result, ()) = tokio::join!(
+        shutdown,
+        server.run(&keyring, shutdown_token.clone()),
+        refresh_loop.run(
+            jwks.max_age,
+            config.auth.jwks_refresh_min_interval(),
+            shutdown_token
+        ),
+    );
 
     result
 }

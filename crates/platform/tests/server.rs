@@ -2,7 +2,7 @@
 mod helpers;
 
 use futures_util::{SinkExt, StreamExt};
-use helpers::{TestServer, assert_accepted, assert_rejected};
+use helpers::{TestServer, assert_accepted, assert_rejected, echo};
 use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,18 +24,19 @@ const LIMIT: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn echoes_text() {
     let server = TestServer::start().await;
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     ws.send(Message::text("hello")).await.unwrap();
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
-    assert_eq!(msg, Message::text("hello"));
+    assert_eq!(msg, echo("hello"));
 }
 
 #[tokio::test]
 async fn shutdown_sends_restart_and_returns_ok() {
     let server = TestServer::start().await;
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
 
     server.shutdown.cancel();
 
@@ -61,7 +62,7 @@ async fn stalled_handshake_does_not_block_shutdown() {
         .unwrap(); // headers never finished
 
     // accept() is FIFO: once this round-trips, `stalled` has been accepted and is mid-handshake
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
     ws.send(Message::text("sync")).await.unwrap();
     timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
@@ -127,7 +128,8 @@ async fn stalled_handshake_is_dropped_after_timeout() {
 #[tokio::test]
 async fn non_reading_client_does_not_block_shutdown() {
     let server = TestServer::start().await;
-    let ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     let (mut tx, _rx) = ws.split();
 
@@ -168,7 +170,8 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
     )])
     .await;
 
-    let ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     let (mut tx, mut rx) = ws.split();
 
@@ -213,7 +216,8 @@ async fn new_connections_are_refused_while_draining() {
     let server = TestServer::start().await;
 
     // hold the drain open: a client that stops reading makes its close frame wait `close_timeout`
-    let ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     let (mut tx, _rx) = ws.split();
     let payload = "x".repeat(64 * 1024);
@@ -282,19 +286,20 @@ const SMALL_LIMITS: [(&str, &str); 2] = [
 async fn message_at_the_limits_is_echoed() {
     let server = TestServer::start_with(&SMALL_LIMITS).await;
 
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     // two full frames make one full message
     ws.send(Message::Frame(Frame::message(
-        vec![0; 1024],
-        OpCode::Data(Data::Binary),
+        vec![b'x'; 1024],
+        OpCode::Data(Data::Text),
         false,
     )))
     .await
     .unwrap();
 
     ws.send(Message::Frame(Frame::message(
-        vec![0; 1024],
+        vec![b'x'; 1024],
         OpCode::Data(Data::Continue),
         true,
     )))
@@ -303,14 +308,14 @@ async fn message_at_the_limits_is_echoed() {
 
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
-    assert_eq!(msg, Message::binary(vec![0; 2048]));
+    assert_eq!(msg, echo(&"x".repeat(2048)));
 }
 
 #[tokio::test]
 async fn oversized_frame_is_closed_as_too_big() {
     let server = TestServer::start_with(&SMALL_LIMITS).await;
 
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
 
     ws.send(Message::binary(vec![0; 1024 + 1])).await.unwrap();
 
@@ -324,7 +329,7 @@ async fn oversized_frame_is_closed_as_too_big() {
 async fn oversized_message_is_closed_as_too_big() {
     let server = TestServer::start_with(&SMALL_LIMITS).await;
 
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
 
     // every frame fits the frame limit; together they don't fit the message limit
     for (len, opcode, is_final) in [
@@ -352,7 +357,7 @@ const ONE_SLOT: [(&str, &str); 1] = [("SERVER_MAX_CONNECTIONS", "1")];
 #[tokio::test]
 async fn full_node_rejects_with_503() {
     let server = TestServer::start_with(&ONE_SLOT).await;
-    let _ws = assert_accepted(server.connect().await);
+    let _ws = server.connect().await.unwrap();
 
     assert_rejected(server.connect().await);
 }
@@ -360,7 +365,7 @@ async fn full_node_rejects_with_503() {
 #[tokio::test]
 async fn closed_connection_frees_its_slot() {
     let server = TestServer::start_with(&ONE_SLOT).await;
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
 
     assert_rejected(server.connect().await);
 
@@ -400,7 +405,7 @@ async fn stalled_handshake_holds_a_slot_until_timeout() {
 #[tokio::test]
 async fn stalled_rejection_does_not_block_shutdown() {
     let server = TestServer::start_with(&ONE_SLOT).await;
-    let _ws = assert_accepted(server.connect().await);
+    let _ws = server.connect().await.unwrap();
 
     // the node is full: this one is being rejected, and never sends its request
     let _stalled = TcpStream::connect(server.addr).await.unwrap();
@@ -425,7 +430,7 @@ const FAST_PINGS: [(&str, &str); 2] = [
 async fn first_ping_comes_after_one_interval() {
     let server = TestServer::start_with(&FAST_PINGS).await;
     let started = Instant::now();
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
     assert!(
@@ -434,7 +439,7 @@ async fn first_ping_comes_after_one_interval() {
     );
 
     assert!(
-        started.elapsed() >= server.config.ping_interval(),
+        started.elapsed() >= server.config.server.ping_interval(),
         "first ping came before one interval: {:?}",
         started.elapsed()
     );
@@ -443,10 +448,12 @@ async fn first_ping_comes_after_one_interval() {
 #[tokio::test]
 async fn client_answering_pings_stays_connected() {
     let server = TestServer::start_with(&FAST_PINGS).await;
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
     let ping_pong_cycles = 4;
 
-    let deadline = tokio::time::Instant::now() + server.config.peer_timeout() * ping_pong_cycles;
+    let deadline =
+        tokio::time::Instant::now() + server.config.server.peer_timeout() * ping_pong_cycles;
     let mut pings = 0;
 
     while let Ok(msg) = tokio::time::timeout_at(deadline, ws.next()).await {
@@ -464,7 +471,7 @@ async fn client_answering_pings_stays_connected() {
     // connection isn't closed bc ping/pong kept it alive
     ws.send(Message::text("still here")).await.unwrap();
 
-    let echo = timeout(LIMIT, async {
+    let msg = timeout(LIMIT, async {
         loop {
             match ws.next().await.expect("connection closed").unwrap() {
                 Message::Ping(_) => {}
@@ -475,7 +482,7 @@ async fn client_answering_pings_stays_connected() {
     .await
     .unwrap();
 
-    assert_eq!(echo, Message::text("still here"));
+    assert_eq!(msg, echo("still here"));
 }
 
 #[tokio::test]
@@ -483,11 +490,11 @@ async fn client_not_answering_pings_is_dropped_after_peer_timeout() {
     let server = TestServer::start_with(&[ONE_SLOT.as_slice(), &FAST_PINGS].concat()).await;
     let started = Instant::now();
 
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
     assert_accepted(server.connect_when_free().await);
 
     let freed_after = started.elapsed();
-    let peer_timeout = server.config.peer_timeout();
+    let peer_timeout = server.config.server.peer_timeout();
     let double_peer_timeout = peer_timeout * 2;
 
     assert!(
@@ -533,20 +540,22 @@ async fn compression_is_never_negotiated() {
 
 #[tokio::test]
 async fn shutdown_reaches_a_throttled_client() {
-    // one token, then one per second: the second message waits a full second to be read
+    // two tokens, one for `auth` and one for "first", then one per second:
+    // the second message waits a full second to be read
     let server = TestServer::start_with(&[
-        ("SERVER_MAX_MESSAGE_BURST", "1"),
+        ("SERVER_MAX_MESSAGE_BURST", "2"),
         ("SERVER_MAX_MESSAGES_PER_SEC", "1"),
     ])
     .await;
 
-    let token_interval = server.config.message_token_interval();
-    let mut ws = assert_accepted(server.connect().await);
+    let token_interval = server.config.server.message_token_interval();
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     ws.send(Message::text("first")).await.unwrap();
     ws.send(Message::text("second")).await.unwrap();
-    let echo = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
-    assert_eq!(echo, Message::text("first"));
+    let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(msg, echo("first"));
 
     // the server now waits for a token before reading "second"
     let started = Instant::now();
@@ -573,10 +582,11 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
     ])
     .await;
 
-    let burst = server.config.max_message_burst();
-    let token_interval = server.config.message_token_interval();
+    let burst = server.config.server.max_message_burst();
+    let token_interval = server.config.server.message_token_interval();
     let extra = 10;
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     let started = Instant::now();
     for i in 0..burst + extra {
@@ -585,8 +595,8 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
 
     // every message comes back, in order: nothing dropped, nothing closed
     for i in 0..burst + extra {
-        let echo = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
-        assert_eq!(echo, Message::text(i.to_string()));
+        let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(msg, echo(&i.to_string()));
     }
 
     // the burst goes through at once, each extra message waits for its own token
@@ -615,7 +625,8 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
     .await;
 
     let messages = 21; // 20 throttled reads: 1 s, more than three peer timeouts
-    let mut ws = assert_accepted(server.connect().await);
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
 
     let started = Instant::now();
     for i in 0..messages {
@@ -629,7 +640,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
             match ws.next().await.expect("connection closed").unwrap() {
                 Message::Ping(_) => {}
                 msg => {
-                    assert_eq!(msg, Message::text(echoes.to_string()));
+                    assert_eq!(msg, echo(&echoes.to_string()));
                     echoes += 1;
                 }
             }
@@ -640,7 +651,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
 
     // the client was throttled for longer than the peer timeout, and wasn't dropped
     let elapsed = started.elapsed();
-    let peer_timeout = server.config.peer_timeout();
+    let peer_timeout = server.config.server.peer_timeout();
     assert!(
         elapsed > peer_timeout,
         "throttled for only {elapsed:?}, not past the {peer_timeout:?} peer timeout"

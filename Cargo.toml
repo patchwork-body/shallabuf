@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/platform"]
+members = ["crates/backoff", "crates/bootstrap", "crates/cfg", "crates/jose", "crates/platform", "crates/testkit", "crates/tokens"]
 resolver = "2"
 
 [workspace.package]
@@ -12,7 +12,13 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+backoff = { path = "crates/backoff" }
+bootstrap = { path = "crates/bootstrap" }
+cfg = { path = "crates/cfg" }
+jose = { path = "crates/jose" }
+tokens = { path = "crates/tokens" }
 db = { path = "crates/db" }
+testkit = { path = "crates/testkit" }
 
 # Async runtime
 tokio = { version = "1.47.1", features = [
@@ -35,7 +41,8 @@ axum = { version = "0.8", features = ["json"] }
 axum-extra = { version = "0.10", features = ["typed-header", "query"] }
 tower-http = { version = "0.6", features = ["cors"] }
 reqwest   = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
-url = "2.5"
+url = { version = "2.5", features = ["serde"] }
+headers = "0.4"
 
 # Storage
 sqlx = { version = "0.8", features = [
@@ -54,8 +61,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Crypto / auth
-argon2 = "0.5"
+argon2 = { version = "0.5", features = ["std"] }
 jsonwebtoken = "9.3"
+ring = "0.17"
+secrecy = { version = "0.10.3", features = ["serde"] }
 sha2 = "0.10"
 
 # Encoding
@@ -90,6 +99,7 @@ libc = "0.2.189"
 
 # Testing
 temp-env = "0.3"
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -79,11 +79,35 @@ impl TokenBucket {
         )
     }
 
-    /// Waits until a token is left, then takes it.
-    /// Cancel-safe: dropped while waiting, it takes nothing.
-    pub(super) async fn consume(&mut self) {
+    /// Waits for bucket to be refilled, consumes one token, then waits for `f`.
+    /// If dropped before `f` finishes, it gives the token back.
+    pub(super) async fn throttle<T>(&mut self, f: impl Future<Output = T>) -> T {
         while let Some(wait) = self.try_consume() {
             tokio::time::sleep(wait).await;
+        }
+
+        let token = Token(Some(self));
+        let out = f.await;
+        token.spend();
+
+        out
+    }
+}
+
+/// A token taken from its bucket, given back unless spent.
+struct Token<'a>(Option<&'a mut TokenBucket>);
+
+impl Token<'_> {
+    fn spend(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Token<'_> {
+    fn drop(&mut self) {
+        if let Some(bucket) = self.0.take() {
+            // nothing touched the bucket since the take: this undoes it exactly
+            bucket.tokens_left = bucket.tokens_left.saturating_add(1).min(bucket.capacity);
         }
     }
 }
@@ -228,27 +252,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn consume_does_not_wait_until_bucket_is_empty() {
+    async fn throttle_reads_at_once_while_tokens_are_left() {
         let mut bucket = TokenBucket::new(CAPACITY, INTERVAL);
         let start = Instant::now();
 
         for _ in 0..CAPACITY {
-            bucket.consume().await;
+            bucket.throttle(std::future::ready(())).await;
         }
 
         assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(bucket.try_consume(), Some(INTERVAL));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn consume_waits_for_the_next_token_and_takes_it() {
+    async fn throttle_waits_for_the_next_token_before_reading() {
         let mut bucket = TokenBucket::new(CAPACITY, INTERVAL);
 
         empty_bucket(&mut bucket);
         let start = Instant::now();
-        bucket.consume().await;
+        let read_at = bucket.throttle(async { Instant::now() }).await;
 
-        assert_eq!(start.elapsed(), INTERVAL);
+        assert_eq!(read_at - start, INTERVAL);
         // the token that arrived was taken, not left for the next read
         assert_eq!(bucket.try_consume(), Some(INTERVAL));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_read_gives_its_token_back() {
+        let mut bucket = TokenBucket::new(CAPACITY, INTERVAL);
+
+        // like `Connection::recv` dropped by `select!` while waiting for the peer
+        let read = bucket.throttle(std::future::pending::<()>());
+        let _ = tokio::time::timeout(Duration::ZERO, read).await;
+
+        empty_bucket(&mut bucket);
     }
 }

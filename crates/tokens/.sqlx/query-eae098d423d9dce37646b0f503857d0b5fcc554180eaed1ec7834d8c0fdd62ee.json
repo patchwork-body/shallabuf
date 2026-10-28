@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH organization AS (\n            INSERT INTO organizations (name) VALUES ($1) RETURNING id\n        )\n        INSERT INTO apps (app_id, app_secret_hash, name, organization_id)\n        SELECT $1, $2, $1, id FROM organization\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eae098d423d9dce37646b0f503857d0b5fcc554180eaed1ec7834d8c0fdd62ee"
+}
