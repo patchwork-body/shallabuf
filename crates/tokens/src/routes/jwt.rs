@@ -17,7 +17,7 @@ use thiserror::Error;
 use tracing::error;
 
 use jose::{
-    claims::{ACCESS_TOKEN_LIFETIME, Claims},
+    claims::{ACCESS_TOKEN_LIFETIME, Claims, MAX_TOKEN_BYTES, MAX_USER_ID_BYTES},
     signing::SigningKey,
 };
 
@@ -54,6 +54,15 @@ pub enum IssueError {
 
     #[error("signing token: {0}")]
     Signing(#[from] jsonwebtoken::errors::Error),
+
+    #[error("userId must not be empty")]
+    EmptyUserId,
+
+    #[error("userId is {len} bytes, max {max}")]
+    UserIdTooLong { len: usize, max: usize },
+
+    #[error("token is {len} bytes, max {max}")]
+    TokenTooLarge { len: usize, max: usize },
 }
 
 impl From<VerifyError> for IssueError {
@@ -73,12 +82,19 @@ impl IntoResponse for IssueError {
             Self::Database(e) => error!(error = %e, "database error verifying app secret"),
             Self::HashFormat(e) => error!(error = %e, "stored app secret hash is malformed"),
             Self::Signing(e) => error!(error = %e, "signing access token failed"),
-            Self::InvalidCredentials => {}
+            Self::TokenTooLarge { len, max } => {
+                error!(len, max, "per-field limits no longer fit the token cap");
+            }
+            Self::InvalidCredentials | Self::EmptyUserId | Self::UserIdTooLong { .. } => {}
         }
 
         match self {
             Self::InvalidCredentials => {
                 (StatusCode::UNAUTHORIZED, self.to_string()).into_response()
+            }
+            // the customer still gets a clear error, even when the fault is ours (TokenTooLarge)
+            Self::EmptyUserId | Self::UserIdTooLong { .. } | Self::TokenTooLarge { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()).into_response()
             }
             Self::Database(_) | Self::HashFormat(_) | Self::Signing(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response()
@@ -90,15 +106,31 @@ impl IntoResponse for IssueError {
 /// # Errors
 ///
 /// Returns an error if:
+/// - `user_id` is empty, or longer than [`MAX_USER_ID_BYTES`];
 /// - `app_id` is unknown;
 /// - `app_secret` doesn't match app's stored hash;
 /// - JWT signing with private key fails;
+/// - the signed token is longer than [`MAX_TOKEN_BYTES`];
 pub async fn issue(
     State(db): State<PgPool>,
     State(signing_key): State<Arc<SigningKey>>,
     auth: TypedHeader<Authorization<Bearer>>,
     Json(request): Json<IssueRequest>,
 ) -> Result<Json<IssueResponse>, IssueError> {
+    // ensure user id fits
+    if let Some(user_id) = &request.user_id {
+        if user_id.is_empty() {
+            return Err(IssueError::EmptyUserId);
+        }
+
+        if user_id.len() > MAX_USER_ID_BYTES {
+            return Err(IssueError::UserIdTooLong {
+                len: user_id.len(),
+                max: MAX_USER_ID_BYTES,
+            });
+        }
+    }
+
     let secret_hash = apps::find_secret_hash(&db, &request.app_id)
         .await?
         .ok_or(IssueError::InvalidCredentials)?;
@@ -110,6 +142,7 @@ pub async fn issue(
         .build();
 
     let access_token = signing_key.sign(&claims)?;
+    ensure_token_fits(&access_token)?;
 
     Ok(Json(IssueResponse {
         access_token,

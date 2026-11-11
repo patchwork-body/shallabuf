@@ -6,6 +6,8 @@ pub const ISSUER: &str = "shallabuf-auth";
 pub const AUDIENCE: &str = "shallabuf-platform";
 pub const ACCESS_TOKEN_LIFETIME: time::Duration = time::Duration::minutes(30);
 pub const SUBJECT_DELIMITER: char = ':';
+pub const MAX_USER_ID_BYTES: usize = 64;
+pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {

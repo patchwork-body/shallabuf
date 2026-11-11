@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use helpers::{TestServer, assert_verified, fixtures::app};
 use jose::{
-    claims::ACCESS_TOKEN_LIFETIME,
+    claims::{ACCESS_TOKEN_LIFETIME, MAX_USER_ID_BYTES},
     jwk::{JwkSet, Key},
 };
 use reqwest::{
@@ -77,7 +77,10 @@ async fn issue_signs_a_token_the_jwks_verifies() {
 
     assert_eq!(verified_token.kid, server.signing_key.jwk.kid);
     assert_eq!(verified_token.claims.sub, format!("{}:user", app::ID));
-    assert_eq!(verified_token.claims.exp - verified_token.claims.iat, body.expires_in);
+    assert_eq!(
+        verified_token.claims.exp - verified_token.claims.iat,
+        body.expires_in
+    );
 }
 
 #[tokio::test]
@@ -112,6 +115,61 @@ async fn issue_makes_up_a_user_id_when_none_is_given() {
         .unwrap();
 
     Uuid::parse_str(user_id).unwrap();
+}
+
+#[tokio::test]
+async fn issue_accepts_a_user_id_at_the_limit() {
+    let server = TestServer::start().await;
+    app::insert(&server.db, app::ID, &app::secret_hash()).await;
+    let user_id = "u".repeat(MAX_USER_ID_BYTES);
+
+    let response = reqwest::Client::new()
+        .post(server.url("/jwt/issue"))
+        .bearer_auth(app::SECRET)
+        .json(&json!({ "appId": app::ID, "userId": user_id }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn issue_rejects_an_empty_user_id() {
+    let server = TestServer::start().await;
+    app::insert(&server.db, app::ID, &app::secret_hash()).await;
+
+    let response = reqwest::Client::new()
+        .post(server.url("/jwt/issue"))
+        .bearer_auth(app::SECRET)
+        .json(&json!({ "appId": app::ID, "userId": "" }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.text().await.unwrap(), "userId must not be empty");
+}
+
+#[tokio::test]
+async fn issue_rejects_a_user_id_over_the_limit() {
+    let server = TestServer::start().await;
+    app::insert(&server.db, app::ID, &app::secret_hash()).await;
+    let user_id = "u".repeat(MAX_USER_ID_BYTES + 1);
+
+    let response = reqwest::Client::new()
+        .post(server.url("/jwt/issue"))
+        .bearer_auth(app::SECRET)
+        .json(&json!({ "appId": app::ID, "userId": user_id }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("userId is 65 bytes, max {MAX_USER_ID_BYTES}")
+    );
 }
 
 #[tokio::test]
