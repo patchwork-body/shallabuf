@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 pub const ISSUER: &str = "shallabuf-auth";
 pub const AUDIENCE: &str = "shallabuf-platform";
@@ -22,33 +21,10 @@ pub struct Claims {
 }
 
 impl Claims {
-    pub fn builder(app_id: String) -> ClaimsBuilder {
-        ClaimsBuilder {
-            app_id,
-            user_id: None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct ClaimsBuilder {
-    app_id: String,
-    user_id: Option<String>,
-}
-
-impl ClaimsBuilder {
-    #[must_use]
-    pub fn user_id(mut self, user_id: Option<String>) -> Self {
-        self.user_id = user_id;
-        self
-    }
-
-    pub fn build(self) -> Claims {
+    pub fn new(app_id: &str, user_id: &str) -> Self {
         let now = OffsetDateTime::now_utc();
-        let app_id = self.app_id;
-        let user_id = self.user_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        Claims {
+        Self {
             iss: ISSUER.to_owned(),
             aud: AUDIENCE.to_owned(),
             sub: format!("{app_id}{SUBJECT_DELIMITER}{user_id}"),

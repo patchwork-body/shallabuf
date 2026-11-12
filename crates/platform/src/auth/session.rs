@@ -100,10 +100,13 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use jose::{
-        claims::Claims, signing::SigningKey, verifying::{KeySet, LEEWAY, VerifyingKey},
+        claims::Claims,
+        signing::SigningKey,
+        verifying::{KeySet, LEEWAY, VerifyingKey},
     };
+
     use testkit::jwks::gen_signing_key;
-use tokio::time::Instant;
+    use tokio::time::Instant;
 
     use super::{Session, expires_at};
 
@@ -126,9 +129,7 @@ use tokio::time::Instant;
     }
 
     fn token(key: &SigningKey, user_id: &str) -> String {
-        let claims = Claims::builder("app_id".to_owned())
-            .user_id(Some(user_id.to_owned()))
-            .build();
+        let claims = Claims::new("app_id", user_id);
 
         key.sign(&claims).unwrap()
     }

@@ -30,7 +30,7 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 pub struct IssueRequest {
     pub app_id: String,
-    pub user_id: Option<String>,
+    pub user_id: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -118,17 +118,15 @@ pub async fn issue(
     Json(request): Json<IssueRequest>,
 ) -> Result<Json<IssueResponse>, IssueError> {
     // ensure user id fits
-    if let Some(user_id) = &request.user_id {
-        if user_id.is_empty() {
-            return Err(IssueError::EmptyUserId);
-        }
+    if request.user_id.is_empty() {
+        return Err(IssueError::EmptyUserId);
+    }
 
-        if user_id.len() > MAX_USER_ID_BYTES {
-            return Err(IssueError::UserIdTooLong {
-                len: user_id.len(),
-                max: MAX_USER_ID_BYTES,
-            });
-        }
+    if request.user_id.len() > MAX_USER_ID_BYTES {
+        return Err(IssueError::UserIdTooLong {
+            len: request.user_id.len(),
+            max: MAX_USER_ID_BYTES,
+        });
     }
 
     let secret_hash = apps::find_secret_hash(&db, &request.app_id)
@@ -137,12 +135,16 @@ pub async fn issue(
 
     verify_app_secret(auth.token(), &secret_hash)?;
 
-    let claims = Claims::builder(request.app_id)
-        .user_id(request.user_id)
-        .build();
-
+    let claims = Claims::new(&request.app_id, &request.user_id);
     let access_token = signing_key.sign(&claims)?;
-    ensure_token_fits(&access_token)?;
+
+    // ensure token fits
+    if access_token.len() > MAX_TOKEN_BYTES {
+        return Err(IssueError::TokenTooLarge {
+            len: access_token.len(),
+            max: MAX_TOKEN_BYTES,
+        });
+    }
 
     Ok(Json(IssueResponse {
         access_token,

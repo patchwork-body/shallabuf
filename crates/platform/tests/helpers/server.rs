@@ -6,8 +6,8 @@ use platform::{
     config::Config,
     server::WsServer,
 };
-use testkit::jwks::gen_signing_key;
 use std::{net::SocketAddr, time::Duration};
+use testkit::jwks::gen_signing_key;
 use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -83,9 +83,7 @@ impl TestServer {
 
     /// A token the node accepts.
     pub(crate) fn token(&self) -> String {
-        let claims = Claims::builder("app".to_owned())
-            .user_id(Some("user".to_owned()))
-            .build();
+        let claims = Claims::new("app", "user");
 
         self.signing_key.sign(&claims).unwrap()
     }

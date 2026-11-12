@@ -84,10 +84,7 @@ mod tests {
     #[test]
     fn signs_with_eddsa_and_names_the_kid() {
         let signing_key = signing_key();
-        let token = signing_key
-            .sign(&Claims::builder("app".to_owned()).build())
-            .unwrap();
-
+        let token = signing_key.sign(&Claims::new("app", "user")).unwrap();
         let header = decode_header(&token).unwrap();
 
         assert_eq!(header.alg, Algorithm::EdDSA);

@@ -5,7 +5,10 @@ mod helpers;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use helpers::{TestServer, assert_verified, fixtures::app};
+use helpers::{
+    TestServer, assert_verified,
+    fixtures::{app, user},
+};
 use jose::{
     claims::{ACCESS_TOKEN_LIFETIME, MAX_USER_ID_BYTES},
     jwk::{JwkSet, Key},
@@ -17,7 +20,6 @@ use reqwest::{
 use serde_json::json;
 use tokens::routes::{jwt::IssueResponse, well_known::JWK_SET_CONTENT_TYPE};
 use tokio::time::timeout;
-use uuid::Uuid;
 
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -54,7 +56,7 @@ async fn issue_signs_a_token_the_jwks_verifies() {
     let response = reqwest::Client::new()
         .post(server.url("/jwt/issue"))
         .bearer_auth(app::SECRET)
-        .json(&json!({ "appId": app::ID, "userId": "user" }))
+        .json(&json!({ "appId": app::ID, "userId": user::ID }))
         .send()
         .await
         .unwrap();
@@ -76,7 +78,10 @@ async fn issue_signs_a_token_the_jwks_verifies() {
     let verified_token = assert_verified(&body.access_token, &jwks);
 
     assert_eq!(verified_token.kid, server.signing_key.jwk.kid);
-    assert_eq!(verified_token.claims.sub, format!("{}:user", app::ID));
+    assert_eq!(
+        verified_token.claims.sub,
+        format!("{}:{}", app::ID, user::ID)
+    );
     assert_eq!(
         verified_token.claims.exp - verified_token.claims.iat,
         body.expires_in
@@ -84,7 +89,7 @@ async fn issue_signs_a_token_the_jwks_verifies() {
 }
 
 #[tokio::test]
-async fn issue_makes_up_a_user_id_when_none_is_given() {
+async fn issue_requires_a_user_id() {
     let server = TestServer::start().await;
     app::insert(&server.db, app::ID, &app::secret_hash()).await;
 
@@ -96,25 +101,7 @@ async fn issue_makes_up_a_user_id_when_none_is_given() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body: IssueResponse = response.json().await.unwrap();
-
-    let response = reqwest::Client::new()
-        .get(server.url("/.well-known/jwks.json"))
-        .send()
-        .await
-        .unwrap();
-    let jwks: JwkSet = response.json().await.unwrap();
-
-    let verified_token = assert_verified(&body.access_token, &jwks);
-    let user_id = verified_token
-        .claims
-        .sub
-        .strip_prefix(&format!("{}:", app::ID))
-        .unwrap();
-
-    Uuid::parse_str(user_id).unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -180,7 +167,7 @@ async fn issue_rejects_an_unknown_app() {
     let response = reqwest::Client::new()
         .post(server.url("/jwt/issue"))
         .bearer_auth(app::SECRET)
-        .json(&json!({ "appId": "other" }))
+        .json(&json!({ "appId": "other", "userId": user::ID }))
         .send()
         .await
         .unwrap();
@@ -197,7 +184,7 @@ async fn issue_rejects_a_wrong_secret() {
     let response = reqwest::Client::new()
         .post(server.url("/jwt/issue"))
         .bearer_auth("other")
-        .json(&json!({ "appId": app::ID }))
+        .json(&json!({ "appId": app::ID, "userId": user::ID }))
         .send()
         .await
         .unwrap();
@@ -217,7 +204,7 @@ async fn issue_hides_a_corrupt_secret_hash_behind_a_server_error() {
     let response = reqwest::Client::new()
         .post(server.url("/jwt/issue"))
         .bearer_auth(app::SECRET)
-        .json(&json!({ "appId": app::ID }))
+        .json(&json!({ "appId": app::ID, "userId": user::ID }))
         .send()
         .await
         .unwrap();
@@ -242,7 +229,7 @@ async fn issue_requires_a_bearer_secret() {
     ] {
         let mut request = client
             .post(server.url("/jwt/issue"))
-            .json(&json!({ "appId": app::ID }));
+            .json(&json!({ "appId": app::ID, "userId": user::ID }));
 
         if let Some(authorization) = &authorization {
             request = request.header(AUTHORIZATION, authorization);
@@ -273,7 +260,7 @@ async fn issue_rejects_a_malformed_body() {
         ),
         (
             "text/plain",
-            r#"{"appId": "app"}"#,
+            r#"{"appId": "app", "userId": "user"}"#,
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
         ),
     ] {
@@ -326,7 +313,7 @@ async fn issue_hides_a_database_error_behind_a_server_error() {
     let response = reqwest::Client::new()
         .post(server.url("/jwt/issue"))
         .bearer_auth(app::SECRET)
-        .json(&json!({ "appId": app::ID }))
+        .json(&json!({ "appId": app::ID, "userId": user::ID }))
         .send()
         .await
         .unwrap();

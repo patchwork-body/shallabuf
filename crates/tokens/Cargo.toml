@@ -40,4 +40,3 @@ reqwest.workspace = true
 temp-env.workspace = true
 testkit.workspace = true
 testcontainers-modules.workspace = true
-uuid.workspace = true

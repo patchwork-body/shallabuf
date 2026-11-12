@@ -146,9 +146,7 @@ mod tests {
     }
 
     fn claims() -> Claims {
-        Claims::builder("app".to_owned())
-            .user_id(Some("user".to_owned()))
-            .build()
+        Claims::new("app", "user")
     }
 
     fn error_kind(result: jsonwebtoken::errors::Result<Claims>) -> ErrorKind {
