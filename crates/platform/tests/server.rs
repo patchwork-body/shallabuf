@@ -2,7 +2,7 @@
 mod helpers;
 
 use futures_util::{SinkExt, StreamExt};
-use helpers::{TestServer, assert_accepted, assert_rejected, echo};
+use helpers::{Client, TestServer, assert_accepted, assert_rejected, echo};
 use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -21,6 +21,57 @@ use tokio_tungstenite::tungstenite::{
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+/// How long a client must hear nothing for a test to conclude nothing is coming.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// `canvas:42` in the test app: its id, as `joined` gives it, and the NATS subject the node follows.
+const CANVAS_ID: &str = "T0nMGF0mGukMGIjoa3GBYQ";
+const CANVAS_SUBJECT: &str = "ch.app.T0nMGF0mGukMGIjoa3GBYQ";
+
+/// Joins `canvas:42`, and waits for `joined`.
+async fn join_canvas(ws: &mut Client) {
+    ws.send(Message::text(r#"{"type":"join","channel":"canvas:42"}"#))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        next_message(ws).await,
+        Message::text(format!(
+            r#"{{"type":"joined","channel":"canvas:42","as":"{CANVAS_ID}"}}"#
+        ))
+    );
+}
+
+/// Leaves `canvas:42`, and waits for `left`.
+async fn leave_canvas(ws: &mut Client) {
+    ws.send(Message::text(format!(
+        r#"{{"type":"leave","channel":"{CANVAS_ID}"}}"#
+    )))
+    .await
+    .unwrap();
+
+    assert_eq!(
+        next_message(ws).await,
+        Message::text(format!(r#"{{"type":"left","channel":"{CANVAS_ID}"}}"#))
+    );
+}
+
+/// The next message from the node, within `LIMIT`.
+async fn next_message(ws: &mut Client) -> Message {
+    timeout(LIMIT, ws.next())
+        .await
+        .expect("no message from the node")
+        .expect("the connection closed")
+        .unwrap()
+}
+
+/// Asserts the node sends nothing more for a while.
+async fn assert_nothing_more(ws: &mut Client) {
+    if let Ok(msg) = timeout(QUIET, ws.next()).await {
+        panic!("expected nothing more, got {msg:?}");
+    }
+}
+
 #[tokio::test]
 async fn echoes_text() {
     let server = TestServer::start().await;
@@ -31,6 +82,239 @@ async fn echoes_text() {
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
     assert_eq!(msg, echo("hello"));
+}
+
+#[tokio::test]
+async fn join_replies_with_the_channel_id() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    ws.send(Message::text(r#"{"type":"join","channel":"canvas:42"}"#))
+        .await
+        .unwrap();
+
+    let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(
+        msg,
+        Message::text(r#"{"type":"joined","channel":"canvas:42","as":"T0nMGF0mGukMGIjoa3GBYQ"}"#)
+    );
+}
+
+#[tokio::test]
+async fn joining_a_new_channel_while_nats_is_away_fails_at_once() {
+    // long enough that a join waiting for NATS can't be mistaken for one that failed at once
+    let mut server = TestServer::start_with(&[("NATS_SUBSCRIBE_TIMEOUT_SECS", "30")]).await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    server.remove_nats().await;
+
+    ws.send(Message::text(r#"{"type":"join","channel":"canvas:42"}"#))
+        .await
+        .unwrap();
+
+    // dropped without a reply: past any pings, the stream ends or breaks
+    let next = timeout(LIMIT, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the join waited for NATS");
+
+    assert!(
+        matches!(next, None | Some(Err(_))),
+        "expected the connection to be dropped, got {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_member_receives_a_published_message_once() {
+    let server = TestServer::start().await;
+    let mut alice = server.connect().await.unwrap();
+    let mut bob = server.connect().await.unwrap();
+    server.authenticate(&mut alice).await;
+    server.authenticate(&mut bob).await;
+    join_canvas(&mut alice).await;
+    join_canvas(&mut bob).await;
+
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    for ws in [&mut alice, &mut bob] {
+        assert_eq!(next_message(ws).await, Message::text(r#"{"n":1}"#));
+        assert_nothing_more(ws).await;
+    }
+}
+
+#[tokio::test]
+async fn members_of_a_channel_share_the_node_s_subscription() {
+    let server = TestServer::start().await;
+    let mut alice = server.connect().await.unwrap();
+    let mut bob = server.connect().await.unwrap();
+    server.authenticate(&mut alice).await;
+    server.authenticate(&mut bob).await;
+
+    join_canvas(&mut alice).await;
+    join_canvas(&mut bob).await;
+
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 1).await;
+}
+
+#[tokio::test]
+async fn nothing_about_a_channel_follows_left() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+    join_canvas(&mut ws).await;
+
+    leave_canvas(&mut ws).await;
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    assert_nothing_more(&mut ws).await;
+}
+
+#[tokio::test]
+async fn leaving_a_channel_never_joined_is_answered_with_left() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    leave_canvas(&mut ws).await;
+}
+
+#[tokio::test]
+async fn the_last_member_leaving_ends_the_subscription() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+    join_canvas(&mut ws).await;
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 1).await;
+
+    leave_canvas(&mut ws).await;
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 0).await;
+
+    // the channel can be joined again, on a fresh subscription
+    join_canvas(&mut ws).await;
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    assert_eq!(next_message(&mut ws).await, Message::text(r#"{"n":1}"#));
+}
+
+#[tokio::test]
+async fn closing_a_connection_leaves_its_channels() {
+    let server = TestServer::start().await;
+    let mut alice = server.connect().await.unwrap();
+    let mut bob = server.connect().await.unwrap();
+    server.authenticate(&mut alice).await;
+    server.authenticate(&mut bob).await;
+    join_canvas(&mut alice).await;
+    join_canvas(&mut bob).await;
+
+    alice.close(None).await.unwrap();
+    drop(alice);
+
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+    assert_eq!(next_message(&mut bob).await, Message::text(r#"{"n":1}"#));
+
+    // if alice were still a member, bob leaving wouldn't end the subscription
+    leave_canvas(&mut bob).await;
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 0).await;
+}
+
+#[tokio::test]
+async fn a_member_that_stops_reading_is_dropped_and_the_others_keep_receiving() {
+    const MESSAGES: usize = 1000;
+
+    let server = TestServer::start_with(&[
+        ("SERVER_MAX_OUTBOX_MESSAGES", "32"),
+        // only a full outbox may drop the slow member in time, not a write timing out
+        ("SERVER_SEND_TIMEOUT_SECS", "60"),
+    ])
+    .await;
+
+    let mut slow = server.connect().await.unwrap();
+    let mut fast = server.connect().await.unwrap();
+    server.authenticate(&mut slow).await;
+    server.authenticate(&mut fast).await;
+    join_canvas(&mut slow).await;
+    join_canvas(&mut fast).await;
+
+    let reader = tokio::spawn(async move {
+        for received in 0..MESSAGES {
+            match timeout(LIMIT, fast.next()).await {
+                Ok(Some(Ok(Message::Text(_)))) => {}
+                other => panic!("the fast member stopped receiving after {received}: {other:?}"),
+            }
+        }
+
+        fast
+    });
+
+    // 16 MiB in all: more than the socket buffers hold for a member that doesn't read
+    let padding = "x".repeat(16 * 1024);
+
+    for n in 0..MESSAGES {
+        server
+            .publish(
+                CANVAS_SUBJECT,
+                &format!(r#"{{"n":{n},"padding":"{padding}"}}"#),
+            )
+            .await;
+
+        // paced, so the member that reads keeps up
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let mut fast = reader.await.unwrap();
+
+    // never read from: if it were still a member, the channel would outlive the fast member leaving
+    leave_canvas(&mut fast).await;
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 0).await;
+
+    drop(slow);
+}
+
+#[tokio::test]
+async fn join_with_an_empty_name_is_refused() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    ws.send(Message::text(r#"{"type":"join","channel":""}"#))
+        .await
+        .unwrap();
+
+    let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+
+    assert_eq!(
+        msg,
+        Message::text(
+            r#"{"type":"error","channel":"","code":"invalid_channel_name","message":"channel name is empty"}"#
+        )
+    );
+}
+
+#[tokio::test]
+async fn join_before_authenticating_closes_with_policy_violation() {
+    let server = TestServer::start().await;
+    let mut ws = server.connect().await.unwrap();
+
+    ws.send(Message::text(r#"{"type":"join","channel":"canvas:42"}"#))
+        .await
+        .unwrap();
+
+    let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
+
+    let Message::Close(Some(frame)) = msg else {
+        panic!("expected a close frame, got {msg:?}");
+    };
+
+    assert_eq!(frame.code, CloseCode::Policy);
 }
 
 #[tokio::test]

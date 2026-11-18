@@ -39,7 +39,8 @@ anyhow.workspace = true
 derive_builder.workspace = true
 yrs.workspace = true
 base64.workspace = true
-uuid.workspace = true
+sha2.workspace = true
+rand.workspace = true
 sqlx.workspace = true
 time.workspace = true
 libc.workspace = true
@@ -48,5 +49,6 @@ libc.workspace = true
 
 [dev-dependencies]
 temp-env.workspace = true
+testcontainers-modules.workspace = true
 testkit.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

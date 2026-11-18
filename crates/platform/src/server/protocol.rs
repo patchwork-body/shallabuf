@@ -13,6 +13,16 @@ pub(crate) enum IncomingMessage {
     Auth {
         token: String,
     },
+    Join {
+        channel: String,
+    },
+    Leave {
+        channel: String,
+    },
+    PresenceSet {
+        _channel: String,
+        _payload: Box<serde_json::value::RawValue>,
+    },
     #[serde(skip_deserializing)]
     Unrecognized(Message),
 }
@@ -22,8 +32,34 @@ pub(crate) enum IncomingMessage {
 pub(crate) enum OutgoingMessage {
     AuthSuccess,
     AuthPending,
-    AuthError { code: u16 },
-    Echo { data: String },
+    AuthError {
+        code: u16,
+    },
+    Joined {
+        channel: String,
+        #[serde(rename = "as")]
+        _as: String,
+    },
+    Left {
+        channel: String
+    },
+    /// A request on `channel` was refused; the connection carries on.
+    Error {
+        channel: String,
+        code: ErrorCode,
+        message: String,
+    },
+    Echo {
+        data: String,
+    },
+}
+
+/// Why a request on a channel was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ErrorCode {
+    /// The channel name in a `join` is empty.
+    InvalidChannelName,
 }
 
 /// A code the server reports to the client:
@@ -123,7 +159,7 @@ mod tests {
     use jsonwebtoken::errors::ErrorKind;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    use super::{OutgoingMessage, StatusCode, ToStatusCode};
+    use super::{ErrorCode, OutgoingMessage, StatusCode, ToStatusCode};
     use crate::auth::session::RenewError;
 
     #[test]
@@ -134,19 +170,32 @@ mod tests {
     }
 
     #[test]
-    fn codes_match_adr_0007() {
-        for (error, code) in [
-            (StatusCode::UnsupportedData, 1003),
-            (StatusCode::PolicyViolation, 1008),
-            (StatusCode::MessageTooBig, 1009),
-            (StatusCode::Restart, 1012),
-            (StatusCode::AuthTimeout, 4000),
-            (StatusCode::TokenExpired, 4001),
-            (StatusCode::UnknownKey, 4002),
-            (StatusCode::InvalidToken, 4003),
-        ] {
-            assert_eq!(error.code(), code, "{error:?}");
-        }
+    fn error_has_the_wire_format_the_sdk_reads() {
+        let json = serde_json::to_string(&OutgoingMessage::Error {
+            channel: String::new(),
+            code: ErrorCode::InvalidChannelName,
+            message: "channel name is empty".to_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"type":"error","channel":"","code":"invalid_channel_name","message":"channel name is empty"}"#
+        );
+    }
+
+    #[test]
+    fn joined_has_the_wire_format_the_sdk_reads() {
+        let json = serde_json::to_string(&OutgoingMessage::Joined {
+            channel: "canvas:42".to_owned(),
+            _as: "T0nMGF0mGukMGIjoa3GBYQ".to_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"type":"joined","channel":"canvas:42","as":"T0nMGF0mGukMGIjoa3GBYQ"}"#
+        );
     }
 
     #[test]

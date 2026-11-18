@@ -1,10 +1,12 @@
 use anyhow::{Context, Error};
+use async_nats::connection::State;
 use futures_util::{SinkExt, StreamExt};
 use jose::{claims::Claims, signing::SigningKey};
 use platform::{
-    auth::jwks::{self, Keyring},
+    auth::jwks,
     config::Config,
-    server::WsServer,
+    nats,
+    server::{Registry, WsServer},
 };
 use std::{net::SocketAddr, time::Duration};
 use testkit::jwks::gen_signing_key;
@@ -15,11 +17,12 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::jwks::serve_jwks_once;
+use super::{jwks::serve_jwks_once, nats::TestNats};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FREE_SLOT_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const NATS_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -28,10 +31,12 @@ pub(crate) struct TestServer {
     pub config: &'static Config,
     pub shutdown: CancellationToken,
     pub handle: JoinHandle<Result<(), Error>>,
-    pub _keyring: Keyring,
 
     /// Signs the tokens the node accepts: its JWK is the one the node fetched.
     signing_key: SigningKey,
+
+    nats: Option<TestNats>,
+    nats_client: async_nats::Client,
 }
 
 impl TestServer {
@@ -42,7 +47,11 @@ impl TestServer {
     pub(crate) async fn start_with(overrides: &[(&str, &str)]) -> Self {
         let signing_key = gen_signing_key();
         let jwks_url = serve_jwks_once(&signing_key.jwk);
-        let mut env = vec![("AUTH_JWKS_URL", jwks_url.as_str())];
+        let nats_server = TestNats::start().await;
+        let mut env = vec![
+            ("AUTH_JWKS_URL", jwks_url.as_str()),
+            ("NATS_URL", nats_server.url.as_str()),
+        ];
         env.extend_from_slice(overrides);
 
         let config = testkit::with_test_env!(&env, || Config::from_env().unwrap());
@@ -64,11 +73,14 @@ impl TestServer {
         let keyring = refresh_loop.keyring();
         let shutdown = CancellationToken::new();
 
+        let (nats, _) = nats::connect(&config.nats).await.unwrap();
+        let nats_client = nats.clone();
+        let registry = Registry::new(nats, config.nats.subscribe_timeout(), shutdown.clone());
+
         let handle = tokio::spawn({
-            let keyring = keyring.clone();
             let shutdown = shutdown.clone();
 
-            async move { server.run(&keyring, shutdown.clone()).await }
+            async move { server.run(&keyring, &registry, shutdown.clone()).await }
         });
 
         Self {
@@ -76,9 +88,57 @@ impl TestServer {
             config,
             shutdown,
             handle,
-            _keyring: keyring,
             signing_key,
+            nats: Some(nats_server),
+            nats_client,
         }
+    }
+
+    /// Stops the node's NATS and removes it, returning once the node's client has noticed.
+    pub(crate) async fn remove_nats(&mut self) {
+        self.nats
+            .take()
+            .expect("NATS already removed")
+            .remove()
+            .await;
+
+        // returns only once the node itself knows: its client is the one that notices the connection drop
+        timeout(NATS_NOTICE_TIMEOUT, async {
+            while self.nats_client.connection_state() == State::Connected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the node never noticed NATS was gone");
+    }
+
+    /// Publishes `payload` on `subject` as another node would, returning once it's sent.
+    pub(crate) async fn publish(&self, subject: &str, payload: &str) {
+        self.nats_client
+            .publish(subject.to_owned(), payload.to_owned().into())
+            .await
+            .unwrap();
+
+        self.nats_client.flush().await.unwrap();
+    }
+
+    /// Waits until NATS holds `expected` subscriptions on `subject`: the node subscribes and unsubscribes asynchronously.
+    pub(crate) async fn wait_for_subscriptions(&self, subject: &str, expected: usize) {
+        let nats = self.nats.as_ref().expect("NATS was removed");
+        let mut count = nats.subscriptions(subject).await;
+
+        let reached = timeout(NATS_NOTICE_TIMEOUT, async {
+            while count != expected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                count = nats.subscriptions(subject).await;
+            }
+        })
+        .await;
+
+        assert!(
+            reached.is_ok(),
+            "expected {expected} subscriptions on {subject}, NATS holds {count}"
+        );
     }
 
     /// A token the node accepts.

@@ -1,6 +1,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use jose::verifying::{KeySet, LEEWAY, Verified, VerifyError};
+use jose::{
+    claims::SUBJECT_DELIMITER,
+    verifying::{KeySet, LEEWAY, Verified, VerifyError},
+};
 use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,7 +41,7 @@ impl Session {
 
     /// Replaces this session with one for `token`, if `token` is for the same subject.
     ///
-    /// A renewal can change permissions, never identity (ADR 0007, point 3).
+    /// A renewal can change permissions, never identity.
     /// On any error, this session stays as it was.
     ///
     /// # Errors
@@ -81,6 +84,12 @@ impl Session {
         self.sub.as_str()
     }
 
+    pub fn app_id(&self) -> &str {
+        self.sub
+            .split_once(SUBJECT_DELIMITER)
+            .map_or(self.sub.as_str(), |(app_id, _)| app_id)
+    }
+
     pub const fn expires_at(&self) -> Instant {
         self.expires_at
     }
@@ -99,13 +108,9 @@ fn expires_at(exp: i64) -> Instant {
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use jose::{
-        claims::Claims,
-        signing::SigningKey,
-        verifying::{KeySet, LEEWAY, VerifyingKey},
-    };
+    use jose::{signing::SigningKey, verifying::LEEWAY};
 
-    use testkit::jwks::gen_signing_key;
+    use testkit::jwks::{gen_signing_key, key_set};
     use tokio::time::Instant;
 
     use super::{Session, expires_at};
@@ -115,23 +120,19 @@ mod tests {
         i64::try_from(now.as_secs()).unwrap()
     }
 
-    fn key_set(keys: &[&SigningKey]) -> KeySet {
-        keys.iter()
-            .map(|key| {
-                let public_key = key.jwk.to_public_key().unwrap();
-
-                (
-                    key.jwk.kid.clone(),
-                    VerifyingKey::from_public_key(&public_key),
-                )
-            })
-            .collect()
+    fn token(key: &SigningKey, user_id: &str) -> String {
+        testkit::jwks::token(key, "app_id", user_id)
     }
 
-    fn token(key: &SigningKey, user_id: &str) -> String {
-        let claims = Claims::new("app_id", user_id);
+    #[test]
+    fn app_id_is_the_subject_up_to_its_first_delimiter() {
+        let key = gen_signing_key();
 
-        key.sign(&claims).unwrap()
+        // the user id may contain the delimiter too
+        let session =
+            Session::authenticate(&token(&key, "user:with:colons"), &key_set(&[&key])).unwrap();
+
+        assert_eq!(session.app_id(), "app_id");
     }
 
     #[test]

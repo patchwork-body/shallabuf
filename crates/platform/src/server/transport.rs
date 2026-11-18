@@ -1,6 +1,5 @@
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     WebSocketStream,
@@ -61,9 +60,6 @@ pub(super) enum SendError {
 
     #[error("send timed out, peer not reading")]
     TimedOut,
-
-    #[error("serializing message failed")]
-    Serialize(#[source] serde_json::Error),
 }
 
 /// An upgraded WebSocket connection:
@@ -121,13 +117,6 @@ impl Transport {
                 Err(_) => Err(SendError::TimedOut),
             },
         }
-    }
-
-    /// Sends `msg` as a JSON text message, as [`Transport::send`] does.
-    pub(super) async fn send_json(&mut self, msg: &impl Serialize) -> Result<(), SendError> {
-        let json = serde_json::to_string(msg).map_err(SendError::Serialize)?;
-
-        self.send(Message::text(json)).await
     }
 
     /// Sends a close frame with `code` within `close_timeout`.

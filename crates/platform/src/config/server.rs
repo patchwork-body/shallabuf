@@ -121,6 +121,10 @@ pub struct ServerConfig {
     /// Most messages a connection may send per second once its burst is spent.
     /// The token bucket's refill rate.
     max_messages_per_sec: NonZeroU32, // SERVER_MAX_MESSAGES_PER_SEC
+
+    /// Most messages that may wait to be sent to one connection.
+    /// A connection whose outbox is full reads too slowly and is closed.
+    max_outbox_messages: NonZeroUsize, // SERVER_MAX_OUTBOX_MESSAGES
 }
 
 impl ServerConfig {
@@ -174,6 +178,10 @@ impl ServerConfig {
 
     pub const fn max_messages_per_sec(&self) -> u32 {
         self.max_messages_per_sec.get()
+    }
+
+    pub const fn max_outbox_messages(&self) -> usize {
+        self.max_outbox_messages.get()
     }
 
     /// How long one token takes to refill: one second ÷ `max_messages_per_sec`.
@@ -394,6 +402,34 @@ mod tests {
 
             assert!(result.is_err(), "loaded without {var}");
         }
+    }
+
+    #[test]
+    fn reads_max_outbox_messages() {
+        let config = create_config(&[("SERVER_MAX_OUTBOX_MESSAGES", "512")]).unwrap();
+
+        assert_eq!(config.max_outbox_messages(), 512);
+    }
+
+    #[test]
+    fn rejects_max_outbox_messages_that_is_not_a_positive_count() {
+        for value in ["0", "-1", "1.5", "ten"] {
+            assert!(
+                create_config(&[("SERVER_MAX_OUTBOX_MESSAGES", value)]).is_err(),
+                "SERVER_MAX_OUTBOX_MESSAGES={value}: expected an error"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_max_outbox_messages() {
+        let result = testkit::with_test_env!(&[], || {
+            temp_env::with_var_unset("SERVER_MAX_OUTBOX_MESSAGES", || {
+                load_config::<ServerConfig>("SERVER")
+            })
+        });
+
+        assert!(result.is_err(), "loaded without SERVER_MAX_OUTBOX_MESSAGES");
     }
 
     #[test]

@@ -12,7 +12,9 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 use crate::{
     auth::jwks::Keyring,
     config::ServerConfig,
-    server::{connection::handle_connection, transport::reject_connection},
+    server::{
+        channels::registry::Registry, connection::handle_connection, transport::reject_connection,
+    },
 };
 
 #[derive(Debug)]
@@ -46,6 +48,7 @@ impl WsServer {
     pub async fn run(
         self,
         keyring: &Keyring,
+        registry: &Registry,
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<()> {
         let slots = Arc::new(Semaphore::new(self.config.max_connections()));
@@ -106,6 +109,7 @@ impl WsServer {
             };
 
             let mut keyring_clone = keyring.clone();
+            let registry_clone = registry.clone();
 
             tracker.spawn(
                 async move {
@@ -115,6 +119,7 @@ impl WsServer {
                         stream,
                         self.config,
                         &mut keyring_clone,
+                        &registry_clone,
                         shutdown_token_clone,
                     )
                     .await
@@ -132,6 +137,7 @@ impl WsServer {
         shutdown_token.cancel();
         tracker.close();
         tracker.wait().await;
+        registry.close().await;
         info!("server stopped");
 
         result.context("accepting connections")

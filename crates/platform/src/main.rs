@@ -1,7 +1,12 @@
 use anyhow::Context;
 use bootstrap::shutdown_listener;
 use dotenvy::dotenv;
-use platform::{auth::jwks, config::Config, server::WsServer};
+use platform::{
+    auth::jwks,
+    config::Config,
+    nats,
+    server::{Registry, WsServer},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -24,6 +29,7 @@ async fn main() -> anyhow::Result<()> {
 /// Returns an error if:
 /// - the config can't be loaded;
 /// - the JWKS can't be fetched from the auth service;
+/// - NATS can't be reached;
 /// - the server fails to start;
 /// - the server encounters a fatal error while running;
 async fn run() -> anyhow::Result<()> {
@@ -33,25 +39,32 @@ async fn run() -> anyhow::Result<()> {
         jwks::Client::new(config.auth.jwks_url().clone()).context("building the JWKS client")?;
 
     let jwks = jwks_client.fetch().await.context("fetching the JWKS")?;
-
     info!(keys = jwks.keys.len(), max_age = ?jwks.max_age, "fetched the JWKS");
 
     let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
+    let (nats, nats_events) = nats::connect(&config.nats).await?;
+    let nats_watcher = nats::ConnectionWatcher::new(nats_events);
     let keyring = refresh_loop.keyring();
 
     let shutdown_token = CancellationToken::new();
+    let registry = Registry::new(
+        nats,
+        config.nats.subscribe_timeout(),
+        shutdown_token.clone(),
+    );
     let shutdown = shutdown_listener(shutdown_token.clone())?;
     let server = WsServer::bind(&config.server).await?;
 
-    let ((), result, ()) = tokio::join!(
+    let ((), served, (), watched) = tokio::join!(
         shutdown,
-        server.run(&keyring, shutdown_token.clone()),
+        server.run(&keyring, &registry, shutdown_token.clone()),
         refresh_loop.run(
             jwks.max_age,
             config.auth.jwks_refresh_min_interval(),
-            shutdown_token
+            shutdown_token.clone()
         ),
+        nats_watcher.run(config.nats.grace_period(), shutdown_token),
     );
 
-    result
+    watched.and(served)
 }
