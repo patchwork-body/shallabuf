@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO organizations (id, name, created_at, updated_at)\n            VALUES (COALESCE($1, typeid('org')), $2, COALESCE($3, now()), COALESCE($4, now()))\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b545b5b3f635105efc3b1010648b6710b04d6cbd7fd1453e3a352fdb3e3464fe"
+}

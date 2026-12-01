@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                    INSERT INTO app_secrets (id, app_id, hash, created_at, revoked_at, last_used_at)\n                    VALUES (COALESCE($1, typeid('sk')), $2, $3, COALESCE($4, now()), $5, $6)\n                    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bytea",
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36c8d4121085f26d6b4b895acc16cc931f49990e26e5d613f1e9f9342d5e2ff1"
+}

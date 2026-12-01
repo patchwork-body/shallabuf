@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use argon2::password_hash;
 use axum::{
     Json,
     extract::State,
@@ -14,6 +13,7 @@ use axum_extra::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use thiserror::Error;
+use time::{Duration, OffsetDateTime};
 use tracing::error;
 
 use jose::{
@@ -21,10 +21,7 @@ use jose::{
     signing::SigningKey,
 };
 
-use crate::{
-    domain::apps::{VerifyError, verify_app_secret},
-    repositories::apps,
-};
+use crate::{domain::secret::Secret, repositories::app_secrets};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,9 +46,6 @@ pub enum IssueError {
     #[error("invalid app credentials")]
     InvalidCredentials,
 
-    #[error("corrupt password hash: {0}")]
-    HashFormat(#[source] password_hash::Error),
-
     #[error("signing token: {0}")]
     Signing(#[from] jsonwebtoken::errors::Error),
 
@@ -65,22 +59,14 @@ pub enum IssueError {
     TokenTooLarge { len: usize, max: usize },
 }
 
-impl From<VerifyError> for IssueError {
-    fn from(err: VerifyError) -> Self {
-        match err {
-            VerifyError::HashFormat(e) => Self::HashFormat(e),
-            VerifyError::Mismatch => Self::InvalidCredentials,
-        }
-    }
-}
-
 const INTERNAL_ERROR_BODY: &str = "internal server error";
+
+const RECORD_USAGE_INTERVAL: Duration = Duration::hours(1);
 
 impl IntoResponse for IssueError {
     fn into_response(self) -> Response {
         match &self {
             Self::Database(e) => error!(error = %e, "database error verifying app secret"),
-            Self::HashFormat(e) => error!(error = %e, "stored app secret hash is malformed"),
             Self::Signing(e) => error!(error = %e, "signing access token failed"),
             Self::TokenTooLarge { len, max } => {
                 error!(len, max, "per-field limits no longer fit the token cap");
@@ -96,7 +82,7 @@ impl IntoResponse for IssueError {
             Self::EmptyUserId | Self::UserIdTooLong { .. } | Self::TokenTooLarge { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()).into_response()
             }
-            Self::Database(_) | Self::HashFormat(_) | Self::Signing(_) => {
+            Self::Database(_) | Self::Signing(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERROR_BODY).into_response()
             }
         }
@@ -107,8 +93,8 @@ impl IntoResponse for IssueError {
 ///
 /// Returns an error if:
 /// - `user_id` is empty, or longer than [`MAX_USER_ID_BYTES`];
-/// - `app_id` is unknown;
-/// - `app_secret` doesn't match app's stored hash;
+/// - the bearer secret is malformed, unknown, revoked, or belongs to another app;
+/// - the bearer secret doesn't match its stored hash;
 /// - JWT signing with private key fails;
 /// - the signed token is longer than [`MAX_TOKEN_BYTES`];
 pub async fn issue(
@@ -129,11 +115,31 @@ pub async fn issue(
         });
     }
 
-    let secret_hash = apps::find_secret_hash(&db, &request.app_id)
+    let secret = Secret::parse(auth.token()).ok_or(IssueError::InvalidCredentials)?;
+
+    let stored_app_secret = app_secrets::find(&db, secret.id, &request.app_id)
         .await?
         .ok_or(IssueError::InvalidCredentials)?;
 
-    verify_app_secret(auth.token(), &secret_hash)?;
+    if !secret.matches(&stored_app_secret.hash) {
+        return Err(IssueError::InvalidCredentials);
+    }
+
+    // Fire-and-forget, best effort: records the secret's usage at most once per `RECORD_USAGE_INTERVAL`.
+    let now = OffsetDateTime::now_utc();
+
+    if stored_app_secret
+        .last_used_at
+        .is_none_or(|last_used_at| now - last_used_at > RECORD_USAGE_INTERVAL)
+    {
+        let secret_id = secret.id.to_owned();
+
+        tokio::spawn(async move {
+            if let Err(e) = app_secrets::set_last_used_at(&db, &secret_id, now).await {
+                error!(error = %e, secret_id, "recording an app secret's usage failed");
+            }
+        });
+    }
 
     let claims = Claims::new(&request.app_id, &request.user_id);
     let access_token = signing_key.sign(&claims)?;

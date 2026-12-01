@@ -36,14 +36,25 @@ impl TestServer {
             .await
             .unwrap();
 
-        let url = format!(
-            "postgres://postgres:postgres@{}:{}/postgres",
-            container.get_host().await.unwrap(),
-            container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap(),
-        );
+        let host = container.get_host().await.unwrap();
+        let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
 
-        let db = db::pool::connect(&url).await.unwrap();
+        let db = db::pool::connect(&format!(
+            "postgres://postgres:postgres@{host}:{port}/postgres"
+        ))
+        .await
+        .unwrap();
         db::migrate::run(&db).await.unwrap();
+
+        sqlx::query("ALTER ROLE tokens LOGIN PASSWORD 'tokens'")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let service_db =
+            db::pool::connect(&format!("postgres://tokens:tokens@{host}:{port}/postgres"))
+                .await
+                .unwrap();
 
         let config: ServerConfig = testkit::with_test_env!(&[], || load_config("SERVER")).unwrap();
         let config: &'static ServerConfig = Box::leak(Box::new(config));
@@ -55,7 +66,7 @@ impl TestServer {
         let shutdown = CancellationToken::new();
 
         let state = AppState {
-            db: db.clone(),
+            db: service_db,
             signing_key: Arc::clone(&signing_key),
             server: config,
         };

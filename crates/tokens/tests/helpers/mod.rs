@@ -1,4 +1,3 @@
-pub(crate) mod fixtures;
 mod jwks;
 mod server;
 

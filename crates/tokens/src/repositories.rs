@@ -1,1 +1,1 @@
-pub mod apps;
+pub mod app_secrets;

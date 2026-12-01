@@ -1,8 +1,7 @@
 //! Schema migration.
 //!
-//! Safe to run in every environment, including production: applying migrations
-//! is idempotent and never destroys data. Everything destructive lives in
-//! [`crate::seed`], which refuses to touch a non-local database.
+//! Safe to run in every environment, including production:
+//! applying migrations is idempotent and never destroys data.
 //!
 //! # Connection poolers
 //!

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE app_secrets\n        SET last_used_at = $2\n        WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b1dc60f2f5af66d7598a904151b0189dc613a5b6561e6372e7db1bc39f3eddf"
+}
