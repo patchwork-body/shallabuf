@@ -38,7 +38,7 @@ dotenvy.workspace = true
 secrecy.workspace = true
 
 [dev-dependencies]
-db = { workspace = true, features = ["seed"] }
+db = { workspace = true, features = ["migrate", "seed"] }
 reqwest.workspace = true
 temp-env.workspace = true
 testkit.workspace = true
