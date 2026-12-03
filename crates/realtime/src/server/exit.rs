@@ -37,9 +37,7 @@ impl From<SendError> for Exit {
             SendError::Shutdown => Self::restart(),
             // peer isn't reading or the stream is broken: a close frame would stall or fail the same way;
             // a serialization failure is our bug, nothing the client can act on
-            SendError::Failed(_) | SendError::TimedOut => {
-                Self::Drop(e.into())
-            }
+            SendError::Failed(_) | SendError::TimedOut => Self::Drop(e.into()),
         }
     }
 }

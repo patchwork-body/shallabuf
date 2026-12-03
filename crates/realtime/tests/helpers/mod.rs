@@ -1,5 +1,7 @@
+mod client;
 mod jwks;
 mod nats;
 mod server;
 
-pub(crate) use server::{Client, TestServer, assert_accepted, assert_rejected, echo};
+pub(crate) use client::{TestClient, to_message};
+pub(crate) use server::{TestServer, assert_accepted, assert_rejected};

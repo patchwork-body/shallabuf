@@ -8,9 +8,9 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::{auth::session::RenewError, server::channels::registry::SetPresenceError};
 
-#[derive(Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum IncomingMessage {
+pub enum IncomingMessage {
     Auth {
         token: String,
     },
@@ -26,9 +26,9 @@ pub(crate) enum IncomingMessage {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum OutgoingMessage {
+pub enum OutgoingMessage {
     AuthSuccess,
     AuthPending,
     AuthError {
@@ -53,7 +53,7 @@ pub(crate) enum OutgoingMessage {
 /// Why a request on a channel was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ErrorCode {
+pub enum ErrorCode {
     /// The channel name in a `join` is empty.
     InvalidChannelName,
 

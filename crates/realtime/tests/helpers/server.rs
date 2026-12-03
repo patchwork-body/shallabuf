@@ -6,7 +6,10 @@ use realtime::{
     auth::jwks,
     config::Config,
     nats,
-    server::{Registry, WsServer},
+    server::{
+        Registry, WsServer,
+        protocol::{IncomingMessage, OutgoingMessage},
+    },
 };
 use std::{net::SocketAddr, time::Duration};
 use testkit::jwks::gen_signing_key;
@@ -17,7 +20,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{jwks::serve_jwks_once, nats::TestNats};
+use super::{client::to_message, jwks::serve_jwks_once, nats::TestNats};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FREE_SLOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,9 +158,16 @@ impl TestServer {
 
     /// Sends `auth` with a token the node accepts, and waits for `auth_success`.
     pub(crate) async fn authenticate(&self, ws: &mut Client) {
-        ws.send(auth(&self.token())).await.unwrap();
+        ws.send(to_message(&IncomingMessage::Auth {
+            token: self.token(),
+        }))
+        .await
+        .unwrap();
 
-        assert_eq!(next_reply(ws).await, auth_success());
+        assert_eq!(
+            next_reply(ws).await,
+            to_message(&OutgoingMessage::AuthSuccess)
+        );
     }
 
     pub(crate) fn url(&self) -> String {
@@ -194,15 +204,6 @@ impl TestServer {
     }
 }
 
-/// The message that authenticates with `token`.
-fn auth(token: &str) -> Message {
-    Message::text(format!(r#"{{"type":"auth","token":"{token}"}}"#))
-}
-
-fn auth_success() -> Message {
-    Message::text(r#"{"type":"auth_success"}"#)
-}
-
 /// The next message from the node, past any pings.
 async fn next_reply(ws: &mut Client) -> Message {
     timeout(REPLY_TIMEOUT, async {
@@ -215,13 +216,6 @@ async fn next_reply(ws: &mut Client) -> Message {
     })
     .await
     .expect("no reply")
-}
-
-/// What the node sends back for a text message carrying `data`.
-pub(crate) fn echo(data: &str) -> Message {
-    let data = serde_json::to_string(data).unwrap();
-
-    Message::text(format!(r#"{{"type":"echo","data":{data}}}"#))
 }
 
 /// Asserts the node turned the client away with 503.

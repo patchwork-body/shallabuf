@@ -4,7 +4,7 @@ mod conn_id;
 mod connection;
 mod exit;
 mod listener;
-mod protocol;
+pub mod protocol;
 mod router;
 mod token_bucket;
 mod transport;
