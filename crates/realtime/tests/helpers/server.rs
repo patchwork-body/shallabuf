@@ -1,3 +1,4 @@
+use ::redis::AsyncCommands;
 use anyhow::{Context, Error};
 use async_nats::connection::State;
 use futures_util::{SinkExt, StreamExt};
@@ -5,13 +6,14 @@ use jose::{claims::Claims, signing::SigningKey};
 use realtime::{
     auth::jwks,
     config::Config,
-    nats,
+    nats, redis,
     server::{
         Registry, WsServer,
         protocol::{IncomingMessage, OutgoingMessage},
     },
 };
-use std::{net::SocketAddr, time::Duration};
+use serde_json::Value;
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use testkit::jwks::gen_signing_key;
 use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
@@ -20,7 +22,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{client::to_message, jwks::serve_jwks_once, nats::TestNats};
+use super::{client::to_message, jwks::serve_jwks_once, nats::TestNats, redis::TestRedis};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const FREE_SLOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,6 +36,7 @@ pub(crate) struct TestServer {
     pub config: &'static Config,
     pub shutdown: CancellationToken,
     pub handle: JoinHandle<Result<(), Error>>,
+    pub redis: Option<TestRedis>,
 
     /// Signs the tokens the node accepts: its JWK is the one the node fetched.
     signing_key: SigningKey,
@@ -51,9 +54,11 @@ impl TestServer {
         let signing_key = gen_signing_key();
         let jwks_url = serve_jwks_once(&signing_key.jwk);
         let nats_server = TestNats::start().await;
+        let redis_server = TestRedis::start().await;
         let mut env = vec![
             ("AUTH_JWKS_URL", jwks_url.as_str()),
             ("NATS_URL", nats_server.url.as_str()),
+            ("REDIS_URL", redis_server.url.as_str()),
         ];
         env.extend_from_slice(overrides);
 
@@ -78,12 +83,8 @@ impl TestServer {
 
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
-        let registry = Registry::new(
-            nats,
-            config.nats.subscribe_timeout(),
-            &config.channel,
-            shutdown.clone(),
-        );
+        let redis = redis::connect(&config.redis).await.unwrap();
+        let registry = Registry::new(nats, redis, config, shutdown.clone());
 
         let handle = tokio::spawn({
             let shutdown = shutdown.clone();
@@ -99,6 +100,7 @@ impl TestServer {
             signing_key,
             nats: Some(nats_server),
             nats_client,
+            redis: Some(redis_server),
         }
     }
 
@@ -118,6 +120,23 @@ impl TestServer {
         })
         .await
         .expect("the node never noticed NATS was gone");
+    }
+
+    /// The presences Redis holds for the test app's channel `channel_id`, by connection id.
+    pub(crate) async fn stored_presences(&self, channel_id: &str) -> HashMap<String, Value> {
+        let url = &self.redis.as_ref().expect("Redis was removed").url;
+        let mut redis = ::redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+
+        let hash: HashMap<String, String> =
+            redis.hgetall(format!("ch:app:{channel_id}")).await.unwrap();
+
+        hash.into_iter()
+            .map(|(conn_id, presence)| (conn_id, serde_json::from_str(&presence).unwrap()))
+            .collect()
     }
 
     /// Publishes `payload` on `subject` as another node would, returning once it's sent.

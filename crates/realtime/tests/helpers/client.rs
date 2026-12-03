@@ -97,6 +97,25 @@ impl TestClient {
             .unwrap()
     }
 
+    /// Asserts the node drops the connection without a close frame.
+    pub(crate) async fn assert_dropped(&mut self) {
+        let next = timeout(REPLY_TIMEOUT, async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("the connection was never dropped");
+
+        assert!(
+            matches!(next, None | Some(Err(_))),
+            "expected the connection to be dropped, got {next:?}"
+        );
+    }
+
     /// Asserts the node sends nothing more for a while.
     pub(crate) async fn assert_nothing_more(&mut self) {
         if let Ok(msg) = timeout(QUIET, self.ws.next()).await {

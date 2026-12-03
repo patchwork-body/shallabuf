@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{Ctx, authenticated};
 use crate::server::{
+    channels::registry::SetPresenceError,
     exit::Exit,
     protocol::{ErrorCode, OutgoingMessage, StatusCode},
 };
@@ -70,17 +71,34 @@ pub(super) async fn set_presence(
     let (session, conn_id) = authenticated(ctx.auth_state)?;
     assert_channel_id(&channel)?;
 
-    if let Err(e) = ctx
+    let Err(e) = ctx
         .registry
-        .set_presence(session.app_id(), &channel, conn_id, payload)
+        .set_presence(
+            session.app_id(),
+            session.user_id(),
+            &channel,
+            conn_id,
+            payload,
+        )
         .await
-    {
-        ctx.reply(&OutgoingMessage::Error {
-            channel,
-            code: (&e).into(),
-            message: e.to_string(),
-        });
-    }
+    else {
+        return Ok(());
+    };
+
+    let code = match &e {
+        SetPresenceError::NotAMember => ErrorCode::NotAMember,
+        SetPresenceError::TooLarge { .. } => ErrorCode::LimitExceeded,
+        // Redis failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+        SetPresenceError::Unstored(_) => {
+            return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
+        }
+    };
+
+    ctx.reply(&OutgoingMessage::Error {
+        channel,
+        code,
+        message: e.to_string(),
+    });
 
     Ok(())
 }

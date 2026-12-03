@@ -4,7 +4,7 @@ use dotenvy::dotenv;
 use realtime::{
     auth::jwks,
     config::Config,
-    nats,
+    nats, redis,
     server::{Registry, WsServer},
 };
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
 /// - the config can't be loaded;
 /// - the JWKS can't be fetched from the auth service;
 /// - NATS can't be reached;
+/// - Redis can't be reached;
 /// - the server fails to start;
 /// - the server encounters a fatal error while running;
 async fn run() -> anyhow::Result<()> {
@@ -44,15 +45,11 @@ async fn run() -> anyhow::Result<()> {
     let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
     let (nats, nats_events) = nats::connect(&config.nats).await?;
     let nats_watcher = nats::ConnectionWatcher::new(nats_events);
+    let redis = redis::connect(&config.redis).await?;
     let keyring = refresh_loop.keyring();
 
     let shutdown_token = CancellationToken::new();
-    let registry = Registry::new(
-        nats,
-        config.nats.subscribe_timeout(),
-        &config.channel,
-        shutdown_token.clone(),
-    );
+    let registry = Registry::new(nats, redis, config, shutdown_token.clone());
     let shutdown = shutdown_listener(shutdown_token.clone())?;
     let server = WsServer::bind(&config.server).await?;
 

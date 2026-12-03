@@ -1,6 +1,7 @@
 mod client;
 mod jwks;
 mod nats;
+mod redis;
 mod server;
 
 pub(crate) use client::{TestClient, to_message};

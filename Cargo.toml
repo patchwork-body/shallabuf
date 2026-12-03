@@ -101,7 +101,7 @@ libc = "0.2.189"
 
 # Testing
 temp-env = "0.3"
-testcontainers-modules = { version = "0.15", features = ["postgres", "nats"] }
+testcontainers-modules = { version = "0.15", features = ["postgres", "nats", "redis"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

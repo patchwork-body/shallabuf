@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite::{
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
-use crate::{auth::session::RenewError, server::channels::registry::SetPresenceError};
+use crate::auth::session::RenewError;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -134,15 +134,6 @@ impl StatusCode {
 /// An error the client is told about, by its [`StatusCode`].
 pub(crate) trait ToStatusCode {
     fn to_status_code(&self) -> StatusCode;
-}
-
-impl From<&SetPresenceError> for ErrorCode {
-    fn from(e: &SetPresenceError) -> Self {
-        match e {
-            SetPresenceError::NotAMember => Self::NotAMember,
-            SetPresenceError::TooLarge { .. } => Self::LimitExceeded,
-        }
-    }
 }
 
 impl ToStatusCode for VerifyError {

@@ -194,7 +194,7 @@ async fn closing_a_connection_leaves_its_channels() {
 }
 
 #[tokio::test]
-async fn a_member_that_stops_reading_is_dropped_and_the_others_keep_receiving() {
+async fn member_that_stops_reading_is_dropped_and_the_others_keep_receiving() {
     const MESSAGES: usize = 1000;
 
     let server = TestServer::start_with(&[
@@ -246,7 +246,7 @@ async fn a_member_that_stops_reading_is_dropped_and_the_others_keep_receiving() 
 }
 
 #[tokio::test]
-async fn a_presence_set_gets_no_reply() {
+async fn presence_set_gets_no_reply() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
@@ -254,6 +254,148 @@ async fn a_presence_set_gets_no_reply() {
     ws.set_presence(&canvas, json!({"cursor": [1, 2]})).await;
 
     ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn presence_stored_in_redis() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    ws.set_presence(&canvas, json!({"cursor": [1, 2]})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+    assert_eq!(
+        stored,
+        [json!({"version": 1, "user_id": "user", "payload": {"cursor": [1, 2]}})]
+    );
+}
+
+#[tokio::test]
+async fn every_presence_set_increments_the_version() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+    ws.set_presence(&canvas, json!({"n": 2})).await;
+    // answered only after the writes before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+    assert_eq!(
+        stored,
+        [json!({"version": 2, "user_id": "user", "payload": {"n": 2}})]
+    );
+}
+
+#[tokio::test]
+async fn joining_a_channel_again_keeps_the_presence() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+
+    ws.join(CANVAS).await;
+    ws.set_presence(&canvas, json!({"n": 2})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    // a presence started over by the second join would be back at version 1
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+
+    assert_eq!(
+        stored,
+        [json!({"version": 2, "user_id": "user", "payload": {"n": 2}})]
+    );
+}
+
+#[tokio::test]
+async fn leaving_a_channel_deletes_the_presence() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    bob.set_presence(&canvas, json!({"n": 2})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    bob.leave(&format!("{:022}", 0)).await;
+
+    // answered only once the presence is deleted
+    alice.leave(&canvas).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+
+    assert_eq!(
+        stored,
+        [json!({"version": 1, "user_id": "user", "payload": {"n": 2}})]
+    );
+}
+
+#[tokio::test]
+async fn closing_a_connection_deletes_its_presences() {
+    let server = TestServer::start_with(&ONE_SLOT).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+    let board = ws.join("board:7").await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+    ws.set_presence(&board, json!({"n": 1})).await;
+    // answered only after the writes before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+    assert_eq!(server.stored_presences(&canvas).await.len(), 1);
+    assert_eq!(server.stored_presences(&board).await.len(), 1);
+
+    ws.close().await;
+    // the slot frees once the connection's task ends, after it has left its channels
+    server.connect_when_free().await.unwrap();
+
+    assert!(server.stored_presences(&canvas).await.is_empty());
+    assert!(server.stored_presences(&board).await.is_empty());
+}
+
+#[tokio::test]
+async fn leaving_while_redis_is_away_is_answered_with_left() {
+    let server = TestServer::start_with(&[("REDIS_COMMAND_TIMEOUT_SECS", "1")]).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    server.redis.unwrap().remove().await;
+
+    ws.leave(&canvas).await;
+}
+
+#[tokio::test]
+async fn set_presence_without_redis_drops_connection() {
+    let server = TestServer::start_with(&[("REDIS_COMMAND_TIMEOUT_SECS", "1")]).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    server.redis.unwrap().remove().await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+
+    ws.assert_dropped().await;
 }
 
 #[tokio::test]

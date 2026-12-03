@@ -131,8 +131,8 @@ async fn connection_loop(
     .await;
 
     // on every way out of the loop, a panic included
-    if let AuthState::Authenticated { conn_id, .. } = &auth_state {
-        registry.leave_all(conn_id).await;
+    if let AuthState::Authenticated { session, conn_id, .. } = &auth_state {
+        registry.leave_all(session.app_id(), conn_id).await;
     }
 
     outcome.unwrap_or_else(|_| {

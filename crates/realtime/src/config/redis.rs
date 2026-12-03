@@ -24,7 +24,7 @@ pub struct RedisConfig {
     )]
     connect_timeout: NonZeroDuration, // REDIS_CONNECT_TIMEOUT_SECS
 
-    /// How long one command may wait for Redis's reply.
+    /// How long one command may take, including waiting for a reconnect.
     #[serde(
         rename = "command_timeout_secs",
         deserialize_with = "cfg::deserialize_secs"

@@ -4,6 +4,7 @@ use jose::{
     claims::SUBJECT_DELIMITER,
     verifying::{KeySet, LEEWAY, Verified, VerifyError},
 };
+use jsonwebtoken::errors::ErrorKind;
 use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
@@ -18,7 +19,13 @@ pub enum RenewError {
 #[derive(Debug)]
 pub struct Session {
     kid: String,
+
+    /// `{app_id}:{user_id}`
     sub: String,
+
+    /// Where the first delimiter is in `sub`: the app id ends there.
+    delimiter: usize,
+
     expires_at: Instant,
 }
 
@@ -28,13 +35,19 @@ impl Session {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - [`KeySet::verify`] rejects `token`.
+    /// - [`KeySet::verify`] rejects `token`;
+    /// - the subject has no delimiter, so it names no user;
     pub fn authenticate(token: &str, keys: &KeySet) -> Result<Self, VerifyError> {
         let Verified { kid, claims } = keys.verify(token)?;
+
+        let Some(delimiter) = claims.sub.find(SUBJECT_DELIMITER) else {
+            return Err(VerifyError::Invalid(ErrorKind::InvalidSubject.into()));
+        };
 
         Ok(Self {
             kid,
             sub: claims.sub,
+            delimiter,
             expires_at: expires_at(claims.exp),
         })
     }
@@ -85,9 +98,11 @@ impl Session {
     }
 
     pub fn app_id(&self) -> &str {
-        self.sub
-            .split_once(SUBJECT_DELIMITER)
-            .map_or(self.sub.as_str(), |(app_id, _)| app_id)
+        &self.sub[..self.delimiter]
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.sub[self.delimiter + SUBJECT_DELIMITER.len_utf8()..]
     }
 
     pub const fn expires_at(&self) -> Instant {
@@ -108,7 +123,11 @@ fn expires_at(exp: i64) -> Instant {
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use jose::{signing::SigningKey, verifying::LEEWAY};
+    use jose::{
+        claims::Claims,
+        signing::SigningKey,
+        verifying::{LEEWAY, VerifyError},
+    };
 
     use testkit::jwks::{gen_signing_key, key_set};
     use tokio::time::Instant;
@@ -133,6 +152,30 @@ mod tests {
             Session::authenticate(&token(&key, "user:with:colons"), &key_set(&[&key])).unwrap();
 
         assert_eq!(session.app_id(), "app_id");
+    }
+
+    #[test]
+    fn user_id_is_the_subject_after_its_first_delimiter() {
+        let key = gen_signing_key();
+        let session =
+            Session::authenticate(&token(&key, "user:with:colons"), &key_set(&[&key])).unwrap();
+
+        assert_eq!(session.user_id(), "user:with:colons");
+    }
+
+    #[test]
+    fn subject_without_delimiter_is_invalid() {
+        let key = gen_signing_key();
+        let mut claims = Claims::new("app_id", "user");
+        claims.sub = "app_id".to_owned();
+        let token = key.sign(&claims).unwrap();
+
+        let result = Session::authenticate(&token, &key_set(&[&key]));
+
+        assert!(
+            matches!(result, Err(VerifyError::Invalid(_))),
+            "expected Invalid, got {result:?}"
+        );
     }
 
     #[test]
