@@ -191,7 +191,8 @@ impl Registry {
             // so no update can come between `on_subscribed` and the insert
             let mut subscribers = channel.subscribers.lock().await;
             on_subscribed();
-            subscribers.insert(conn_id, subscriber);
+            // a connection already in the channel keeps its entry
+            subscribers.entry(conn_id).or_insert(subscriber);
             drop(subscribers);
 
             channels.by_conn.entry(conn_id).or_default().insert(subject);
