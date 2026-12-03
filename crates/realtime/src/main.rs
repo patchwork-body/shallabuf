@@ -50,6 +50,7 @@ async fn run() -> anyhow::Result<()> {
     let registry = Registry::new(
         nats,
         config.nats.subscribe_timeout(),
+        &config.channel,
         shutdown_token.clone(),
     );
     let shutdown = shutdown_listener(shutdown_token.clone())?;

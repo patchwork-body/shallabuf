@@ -2,6 +2,8 @@ use anyhow::anyhow;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
+use serde_json::{Map, Value};
+
 use super::{Ctx, authenticated};
 use crate::server::{
     exit::Exit,
@@ -52,6 +54,28 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
     // behind every update already queued for the channel: nothing about it follows `left`
     ctx.reply(&OutgoingMessage::Left { channel });
+
+    Ok(())
+}
+
+pub(super) async fn set_presence(
+    channel: String,
+    payload: Map<String, Value>,
+    ctx: &Ctx<'_>,
+) -> Result<(), Exit> {
+    let (session, conn_id) = authenticated(ctx.auth_state)?;
+
+    if let Err(e) = ctx
+        .registry
+        .set_presence(session.app_id(), &channel, conn_id, payload)
+        .await
+    {
+        ctx.reply(&OutgoingMessage::Error {
+            channel,
+            code: (&e).into(),
+            message: e.to_string(),
+        });
+    }
 
     Ok(())
 }

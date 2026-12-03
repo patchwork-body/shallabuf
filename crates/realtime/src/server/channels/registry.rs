@@ -7,17 +7,47 @@ use std::{
 use anyhow::{Context, bail};
 use async_nats::connection::State;
 use futures_util::StreamExt;
+use serde_json::{Map, Value};
+use thiserror::Error;
 use tokio::sync::{Mutex, mpsc::error::TrySendError};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, warn};
 
-use crate::server::{conn_id::ConnId, connection::Outbox};
+use crate::{
+    config::ChannelConfig,
+    server::{conn_id::ConnId, connection::Outbox},
+};
+
+/// Why a presence write was refused.
+#[derive(Debug, Error)]
+pub(in crate::server) enum SetPresenceError {
+    #[error("not a member of this channel")]
+    NotAMember,
+
+    #[error("presence is {size} bytes, over the limit of {max}")]
+    TooLarge { size: usize, max: usize },
+}
+
+/// A connection's own state in a channel.
+#[derive(Debug)]
+struct Presence {
+    /// Starts at 1.
+    version: u64,
+
+    /// The JSON object, serialized.
+    #[expect(
+        dead_code,
+        reason = "held for broadcasting and snapshots, which read it"
+    )]
+    payload: String,
+}
 
 #[derive(Debug)]
 struct Subscriber {
     outbox: Outbox,
     disconnect_token: CancellationToken,
+    presence: Option<Presence>,
 }
 
 #[derive(Debug)]
@@ -106,6 +136,7 @@ impl Channels {
 pub struct Registry {
     nats_client: async_nats::Client,
     subscribe_timeout: Duration,
+    config: &'static ChannelConfig,
     shutdown_token: CancellationToken,
     channels: Arc<Mutex<Channels>>,
     task_tracker: TaskTracker,
@@ -115,11 +146,13 @@ impl Registry {
     pub fn new(
         nats_client: async_nats::Client,
         subscribe_timeout: Duration, // nats subject subscribe and flush timeout
+        config: &'static ChannelConfig,
         shutdown_token: CancellationToken,
     ) -> Self {
         Self {
             nats_client,
             subscribe_timeout,
+            config,
             shutdown_token,
             channels: Arc::new(Mutex::new(Channels::new())),
             task_tracker: TaskTracker::new(),
@@ -148,6 +181,7 @@ impl Registry {
         let subscriber = Subscriber {
             outbox,
             disconnect_token,
+            presence: None,
         };
 
         let mut channels = self.channels.lock().await;
@@ -252,6 +286,56 @@ impl Registry {
                 let _ = subscription.unsubscribe().await;
             }
         });
+
+        Ok(())
+    }
+
+    /// Replaces the connection's presence in the channel, and increments its version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - the connection isn't a member of the channel;
+    /// - the presence is over its size limit;
+    pub(in crate::server) async fn set_presence(
+        &self,
+        app_id: &str,
+        channel_id: &str,
+        conn_id: &ConnId,
+        payload: Map<String, Value>,
+    ) -> Result<(), SetPresenceError> {
+        // serializing a JSON object can't fail; the limit applies to what's stored and sent
+        let payload = Value::Object(payload).to_string();
+        let size = payload.len();
+        let max = self.config.max_state_bytes();
+
+        if size > max {
+            return Err(SetPresenceError::TooLarge { size, max });
+        }
+
+        let subject = channel_subject(app_id, channel_id);
+
+        let subscribers = self
+            .channels
+            .lock()
+            .await
+            .by_subject
+            .get(&subject)
+            .map(|channel| Arc::clone(&channel.subscribers))
+            .ok_or(SetPresenceError::NotAMember)?;
+
+        let mut subscribers = subscribers.lock().await;
+        let subscriber = subscribers
+            .get_mut(conn_id)
+            .ok_or(SetPresenceError::NotAMember)?;
+
+        let version = subscriber
+            .presence
+            .as_ref()
+            .map_or(1, |presence| presence.version + 1);
+
+        subscriber.presence = Some(Presence { version, payload });
+        drop(subscribers);
 
         Ok(())
     }

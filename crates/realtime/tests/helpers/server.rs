@@ -75,7 +75,12 @@ impl TestServer {
 
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
-        let registry = Registry::new(nats, config.nats.subscribe_timeout(), shutdown.clone());
+        let registry = Registry::new(
+            nats,
+            config.nats.subscribe_timeout(),
+            &config.channel,
+            shutdown.clone(),
+        );
 
         let handle = tokio::spawn({
             let shutdown = shutdown.clone();

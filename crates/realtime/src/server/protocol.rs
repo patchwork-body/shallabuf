@@ -1,11 +1,12 @@
 use jose::verifying::VerifyError;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tokio_tungstenite::tungstenite::{
-    Message, Utf8Bytes,
+    Utf8Bytes,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
-use crate::auth::session::RenewError;
+use crate::{auth::session::RenewError, server::channels::registry::SetPresenceError};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -20,11 +21,9 @@ pub(crate) enum IncomingMessage {
         channel: String,
     },
     PresenceSet {
-        _channel: String,
-        _payload: Box<serde_json::value::RawValue>,
+        channel: String,
+        payload: Map<String, Value>,
     },
-    #[serde(skip_deserializing)]
-    Unrecognized(Message),
 }
 
 #[derive(Serialize)]
@@ -41,16 +40,13 @@ pub(crate) enum OutgoingMessage {
         _as: String,
     },
     Left {
-        channel: String
+        channel: String,
     },
     /// A request on `channel` was refused; the connection carries on.
     Error {
         channel: String,
         code: ErrorCode,
         message: String,
-    },
-    Echo {
-        data: String,
     },
 }
 
@@ -60,6 +56,12 @@ pub(crate) enum OutgoingMessage {
 pub(crate) enum ErrorCode {
     /// The channel name in a `join` is empty.
     InvalidChannelName,
+
+    /// A client's message size hit our config's ceiling.
+    LimitExceeded,
+
+    /// An attempt to perform an action in the channel current connection doesn't belong to.
+    NotAMember,
 }
 
 /// A code the server reports to the client:
@@ -67,7 +69,7 @@ pub(crate) enum ErrorCode {
 /// or in a message when it carries on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusCode {
-    /// A binary message: the protocol is JSON text.
+    /// A binary message, or text that violates the protocol.
     UnsupportedData,
 
     /// A message other than `auth` in the waiting room.
@@ -109,7 +111,7 @@ impl StatusCode {
     /// Never says which check failed: that's only for our logs.
     pub(crate) const fn reason(self) -> &'static str {
         match self {
-            Self::UnsupportedData => "expected a text message",
+            Self::UnsupportedData => "unsupported message",
             Self::PolicyViolation => "expected an auth message",
             Self::MessageTooBig => "message too big",
             Self::Restart => "server restarting",
@@ -132,6 +134,15 @@ impl StatusCode {
 /// An error the client is told about, by its [`StatusCode`].
 pub(crate) trait ToStatusCode {
     fn to_status_code(&self) -> StatusCode;
+}
+
+impl From<&SetPresenceError> for ErrorCode {
+    fn from(e: &SetPresenceError) -> Self {
+        match e {
+            SetPresenceError::NotAMember => Self::NotAMember,
+            SetPresenceError::TooLarge { .. } => Self::LimitExceeded,
+        }
+    }
 }
 
 impl ToStatusCode for VerifyError {
@@ -159,7 +170,9 @@ mod tests {
     use jsonwebtoken::errors::ErrorKind;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    use super::{ErrorCode, OutgoingMessage, StatusCode, ToStatusCode};
+    use serde_json::{Value, json};
+
+    use super::{ErrorCode, IncomingMessage, OutgoingMessage, StatusCode, ToStatusCode};
     use crate::auth::session::RenewError;
 
     #[test]
@@ -196,6 +209,47 @@ mod tests {
             json,
             r#"{"type":"joined","channel":"canvas:42","as":"T0nMGF0mGukMGIjoa3GBYQ"}"#
         );
+    }
+
+    #[test]
+    fn presence_set_carries_its_payload() {
+        let msg = serde_json::from_str::<IncomingMessage>(
+            r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":{"b":2,"a":1}}"#,
+        );
+
+        let Ok(IncomingMessage::PresenceSet { channel, payload }) = msg else {
+            panic!("expected presence_set");
+        };
+
+        assert_eq!(channel, "T0nMGF0mGukMGIjoa3GBYQ");
+        assert_eq!(Value::Object(payload), json!({"a": 1, "b": 2}));
+    }
+
+    #[test]
+    fn text_other_than_a_defined_message_is_not_one() {
+        for text in [
+            r#"{"type":"echo","data":"hello"}"#,
+            r#"{"type":"join"}"#,
+            r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":42}"#,
+            r#"{"channel":"canvas:42"}"#,
+            "hello",
+        ] {
+            assert!(
+                serde_json::from_str::<IncomingMessage>(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_codes_have_the_wire_names_the_sdk_reads() {
+        for (code, name) in [
+            (ErrorCode::InvalidChannelName, "invalid_channel_name"),
+            (ErrorCode::LimitExceeded, "limit_exceeded"),
+            (ErrorCode::NotAMember, "not_a_member"),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{name}\""));
+        }
     }
 
     #[test]

@@ -1,6 +1,5 @@
 mod auth;
 mod channel;
-mod echo;
 
 use anyhow::anyhow;
 use jose::verifying::KeySet;
@@ -87,8 +86,9 @@ pub(super) async fn route(msg: IncomingMessage, ctx: &mut Ctx<'_>) -> Result<(),
         IncomingMessage::Auth { token } => auth::auth(&token, ctx),
         IncomingMessage::Join { channel } => channel::join(channel, ctx).await,
         IncomingMessage::Leave { channel } => channel::leave(channel, ctx).await,
-        IncomingMessage::PresenceSet { .. } => Err(Exit::ClientClosed),
-        IncomingMessage::Unrecognized(raw_msg) => echo::echo(raw_msg, ctx),
+        IncomingMessage::PresenceSet { channel, payload } => {
+            channel::set_presence(channel, payload, ctx).await
+        }
     }
 }
 

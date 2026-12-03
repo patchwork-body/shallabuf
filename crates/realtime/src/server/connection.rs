@@ -157,9 +157,13 @@ async fn on_received(
                 _ => None,
             };
 
-            let incoming_message = incoming_message.unwrap_or(IncomingMessage::Unrecognized(msg));
-
-            router::route(incoming_message, ctx).await.err()
+            match incoming_message {
+                Some(incoming_message) => router::route(incoming_message, ctx).await.err(),
+                None => Some(Exit::close(
+                    StatusCode::UnsupportedData,
+                    anyhow!("peer sent a message the protocol doesn't define"),
+                )),
+            }
         }
         // ping/pong/close: handled by tungstenite
         Some(Ok(_)) => {
