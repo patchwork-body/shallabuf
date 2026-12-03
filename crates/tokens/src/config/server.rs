@@ -17,7 +17,7 @@ pub struct ServerConfig {
     // `openssl genpkey -algorithm ed25519 -outform DER | base64`
     signing_key: SecretString, // SERVER_SIGNING_KEY, base64-encoded Ed25519 PKCS8 DER
 
-    /// How long the platform's copy of the JWKS stays fresh
+    /// How long the realtime service's copy of the JWKS stays fresh
     #[serde(
         rename = "jwks_max_age_secs",
         deserialize_with = "cfg::deserialize_secs"

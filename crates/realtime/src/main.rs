@@ -1,7 +1,7 @@
 use anyhow::Context;
 use bootstrap::shutdown_listener;
 use dotenvy::dotenv;
-use platform::{
+use realtime::{
     auth::jwks,
     config::Config,
     nats,

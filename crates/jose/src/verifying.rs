@@ -8,10 +8,10 @@ use crate::{
     jwk::ED25519_PUBLIC_KEY_LEN,
 };
 
-/// How far the platform's clock may be behind the auth service's when checking `exp`.
+/// How far the realtime service's clock may be behind the auth service's when checking `exp`.
 pub const LEEWAY: Duration = Duration::from_secs(5);
 
-/// One of the auth service's public keys, as the platform reads it from the JWKS.
+/// One of the auth service's public keys, as the realtime service reads it from the JWKS.
 pub struct VerifyingKey {
     decoding_key: DecodingKey,
 }

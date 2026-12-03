@@ -2,7 +2,7 @@ use anyhow::{Context, Error};
 use async_nats::connection::State;
 use futures_util::{SinkExt, StreamExt};
 use jose::{claims::Claims, signing::SigningKey};
-use platform::{
+use realtime::{
     auth::jwks,
     config::Config,
     nats,

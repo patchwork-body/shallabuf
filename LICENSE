@@ -1,6 +1,6 @@
 Copyright (c) 2026 Shallabuf
 
-The Shallabuf server components (api, db, platform, web) are licensed under
+The Shallabuf server components (api, db, realtime, web) are licensed under
 the Elastic License 2.0, reproduced verbatim below. The client SDK under sdk/
 is licensed separately under the Apache License 2.0 -- see sdk/LICENSE.
 For a summary and for commercial licensing, see LICENSING.md.

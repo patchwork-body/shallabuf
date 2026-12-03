@@ -20,7 +20,7 @@ use testkit::jwks::gen_signing_key;
 /// The command that starts the node, with `overrides` replacing individual settings.
 fn node_command(port: u16, nats_url: &str, overrides: &[(&str, &str)]) -> Command {
     let jwks_url = serve_jwks_once(&gen_signing_key().jwk);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_platform"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_realtime"));
 
     command
         // outside the crate, so the developer's .env isn't loaded

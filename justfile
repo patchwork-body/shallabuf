@@ -1,4 +1,4 @@
-components := "api platform"
+components := "api realtime"
 
 [private]
 _run action *targets:
@@ -41,16 +41,16 @@ _fmt-api:
     cargo clippy -p api --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
     cargo fmt -p api
 
-# crates/platform
+# crates/realtime
 [private]
-_dev-platform:
-    systemfd --no-pid -s http::8000 -- cargo watch -x 'run -p platform'
+_dev-realtime:
+    systemfd --no-pid -s http::8000 -- cargo watch -x 'run -p realtime'
 
 [private]
-_lint-platform:
-    cargo clippy -p platform --all-targets --all-features -- -D warnings
+_lint-realtime:
+    cargo clippy -p realtime --all-targets --all-features -- -D warnings
 
 [private]
-_fmt-platform:
-    cargo clippy -p platform --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
-    cargo fmt -p platform
+_fmt-realtime:
+    cargo clippy -p realtime --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
+    cargo fmt -p realtime

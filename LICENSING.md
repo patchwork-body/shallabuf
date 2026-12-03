@@ -6,7 +6,7 @@ without inheriting any restrictions.
 
 | Path | License | Notes |
 | --- | --- | --- |
-| `api/`, `db/`, `platform/` | [Elastic License 2.0](LICENSE) | Rust server components |
+| `api/`, `db/`, `realtime/` | [Elastic License 2.0](LICENSE) | Rust server components |
 | `web/` | [Elastic License 2.0](LICENSE) | Web frontend |
 | `sdk/` | [Apache License 2.0](sdk/LICENSE) | Client SDK — permissive, embed freely |
 

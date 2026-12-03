@@ -8,6 +8,7 @@
 - **Status:** Accepted
 - **Proposed:** 2026-09-27
 - **Accepted:** 2026-11-03
+- **Note:** "the platform" is the realtime service, `crates/realtime`.
 
 ## Context
 
