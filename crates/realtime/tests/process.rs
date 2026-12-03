@@ -48,6 +48,9 @@ fn node_command(port: u16, nats_url: &str, overrides: &[(&str, &str)]) -> Comman
         .env("NATS_CONNECT_TIMEOUT_SECS", "1")
         .env("NATS_SUBSCRIBE_TIMEOUT_SECS", "1")
         .env("NATS_GRACE_PERIOD_SECS", "1")
+        .env("REDIS_URL", "redis://127.0.0.1:6379")
+        .env("REDIS_CONNECT_TIMEOUT_SECS", "1")
+        .env("REDIS_COMMAND_TIMEOUT_SECS", "1")
         .env("AUTH_JWKS_URL", jwks_url)
         .env("AUTH_JWKS_REFRESH_MIN_INTERVAL_SECS", "2")
         .envs(overrides.iter().copied());
