@@ -293,6 +293,28 @@ async fn presence_set_with_a_payload_other_than_an_object_closes_the_connection(
 }
 
 #[tokio::test]
+async fn channel_must_be_an_id_that_join_assigns() {
+    for request in [
+        json!({"type": "leave", "channel": CANVAS}),
+        json!({"type": "presence_set", "channel": CANVAS, "payload": {}}),
+    ] {
+        let server = TestServer::start().await;
+        let mut ws = client(&server).await;
+        ws.join(CANVAS).await;
+
+        // the name, where the id from `joined` belongs
+        ws.send(to_message(&request)).await;
+
+        match ws.next().await {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Unsupported, "{request}");
+            }
+            other => panic!("{request}: expected a close frame, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn presence_set_over_the_size_limit_is_refused() {
     let server = TestServer::start_with(&[("CHANNEL_MAX_STATE_KIB", "1")]).await;
     let mut ws = client(&server).await;
@@ -451,11 +473,11 @@ async fn non_reading_client_does_not_block_shutdown() {
     let (mut tx, _rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `leave` at the 64 KiB message limit, answered by a `left` just as large
-    let request = to_message(&IncomingMessage::Leave {
+    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    let request = to_message(&IncomingMessage::Join {
         channel: "x".repeat(
             64 * 1024
-                - to_message(&IncomingMessage::Leave {
+                - to_message(&IncomingMessage::Join {
                     channel: String::new(),
                 })
                 .len(),
@@ -499,11 +521,11 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
     let (mut tx, mut rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `leave` at the 64 KiB message limit, answered by a `left` just as large
-    let request = to_message(&IncomingMessage::Leave {
+    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    let request = to_message(&IncomingMessage::Join {
         channel: "x".repeat(
             64 * 1024
-                - to_message(&IncomingMessage::Leave {
+                - to_message(&IncomingMessage::Join {
                     channel: String::new(),
                 })
                 .len(),
@@ -549,11 +571,11 @@ async fn new_connections_are_refused_while_draining() {
     server.authenticate(&mut ws).await;
 
     let (mut tx, _rx) = ws.split();
-    // a `leave` at the 64 KiB message limit, answered by a `left` just as large
-    let request = to_message(&IncomingMessage::Leave {
+    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    let request = to_message(&IncomingMessage::Join {
         channel: "x".repeat(
             64 * 1024
-                - to_message(&IncomingMessage::Leave {
+                - to_message(&IncomingMessage::Join {
                     channel: String::new(),
                 })
                 .len(),
@@ -624,17 +646,17 @@ async fn message_at_the_limits_is_answered() {
     let mut ws = server.connect().await.unwrap();
     server.authenticate(&mut ws).await;
 
-    // a `leave` padded to exactly the 2 KiB message limit
-    let channel = "x".repeat(
-        2048 - to_message(&IncomingMessage::Leave {
-            channel: String::new(),
-        })
-        .len(),
-    );
-    let Message::Text(text) = to_message(&IncomingMessage::Leave {
-        channel: channel.clone(),
-    }) else {
-        unreachable!("leave is a text message");
+    // a `presence_set` to a channel not joined, padded to exactly the 2 KiB message limit
+    let presence_set = |padding: String| {
+        to_message(&json!({
+            "type": "presence_set",
+            "channel": CANVAS_ID,
+            "payload": {"padding": padding},
+        }))
+    };
+    let padding = "x".repeat(2048 - presence_set(String::new()).len());
+    let Message::Text(text) = presence_set(padding) else {
+        unreachable!("presence_set is a text message");
     };
     let (first, second) = text.as_bytes().split_at(1024);
 
@@ -657,7 +679,14 @@ async fn message_at_the_limits_is_answered() {
 
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
 
-    assert_eq!(msg, to_message(&OutgoingMessage::Left { channel }));
+    assert_eq!(
+        msg,
+        to_message(&OutgoingMessage::Error {
+            channel: CANVAS_ID.to_owned(),
+            code: ErrorCode::NotAMember,
+            message: "not a member of this channel".to_owned(),
+        })
+    );
 }
 
 #[tokio::test]
@@ -819,7 +848,7 @@ async fn client_answering_pings_stays_connected() {
 
     // connection isn't closed bc ping/pong kept it alive
     ws.send(to_message(&IncomingMessage::Leave {
-        channel: "still-here".to_owned(),
+        channel: CANVAS_ID.to_owned(),
     }))
     .await
     .unwrap();
@@ -838,7 +867,7 @@ async fn client_answering_pings_stays_connected() {
     assert_eq!(
         msg,
         to_message(&OutgoingMessage::Left {
-            channel: "still-here".to_owned()
+            channel: CANVAS_ID.to_owned()
         })
     );
 }
@@ -898,8 +927,8 @@ async fn compression_is_never_negotiated() {
 
 #[tokio::test]
 async fn shutdown_reaches_a_throttled_client() {
-    // two tokens, one for `auth` and one for "first", then one per second:
-    // the second message waits a full second to be read
+    // two tokens, one for `auth` and one for the first `leave`, then one per second:
+    // the second `leave` waits a full second to be read
     let server = TestServer::start_with(&[
         ("SERVER_MAX_MESSAGE_BURST", "2"),
         ("SERVER_MAX_MESSAGES_PER_SEC", "1"),
@@ -911,12 +940,12 @@ async fn shutdown_reaches_a_throttled_client() {
     server.authenticate(&mut ws).await;
 
     ws.send(to_message(&IncomingMessage::Leave {
-        channel: "first".to_owned(),
+        channel: format!("{:022}", 1),
     }))
     .await
     .unwrap();
     ws.send(to_message(&IncomingMessage::Leave {
-        channel: "second".to_owned(),
+        channel: format!("{:022}", 2),
     }))
     .await
     .unwrap();
@@ -924,15 +953,15 @@ async fn shutdown_reaches_a_throttled_client() {
     assert_eq!(
         msg,
         to_message(&OutgoingMessage::Left {
-            channel: "first".to_owned()
+            channel: format!("{:022}", 1)
         })
     );
 
-    // the server now waits for a token before reading "second"
+    // the server now waits for a token before reading the second `leave`
     let started = Instant::now();
     server.shutdown.cancel();
 
-    // an answer to "second" here would mean the client was never throttled
+    // an answer to the second `leave` here would mean the client was never throttled
     match timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap() {
         Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Restart),
         other => panic!("expected close frame, got {other:?}"),
@@ -962,7 +991,7 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
     let started = Instant::now();
     for i in 0..burst + extra {
         ws.send(to_message(&IncomingMessage::Leave {
-            channel: i.to_string(),
+            channel: format!("{i:022}"),
         }))
         .await
         .unwrap();
@@ -974,7 +1003,7 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
         assert_eq!(
             msg,
             to_message(&OutgoingMessage::Left {
-                channel: i.to_string()
+                channel: format!("{i:022}")
             })
         );
     }
@@ -1011,7 +1040,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
     let started = Instant::now();
     for i in 0..messages {
         ws.send(to_message(&IncomingMessage::Leave {
-            channel: i.to_string(),
+            channel: format!("{i:022}"),
         }))
         .await
         .unwrap();
@@ -1027,7 +1056,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
                     assert_eq!(
                         msg,
                         to_message(&OutgoingMessage::Left {
-                            channel: answers.to_string()
+                            channel: format!("{answers:022}")
                         })
                     );
                     answers += 1;

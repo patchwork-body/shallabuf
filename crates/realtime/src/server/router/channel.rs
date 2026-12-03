@@ -7,8 +7,11 @@ use serde_json::{Map, Value};
 use super::{Ctx, authenticated};
 use crate::server::{
     exit::Exit,
-    protocol::{ErrorCode, OutgoingMessage},
+    protocol::{ErrorCode, OutgoingMessage, StatusCode},
 };
+
+/// Length of a channel id: 128 bits in base64url without padding.
+const CHANNEL_ID_LEN: usize = 22;
 
 pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
@@ -24,7 +27,7 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     }
 
     let hash = Sha256::digest(channel.as_bytes());
-    let id = URL_SAFE_NO_PAD.encode(&hash[..16]);
+    let id = URL_SAFE_NO_PAD.encode(&hash[..16]); // == `CHANNEL_ID_LEN`
     let joined = OutgoingMessage::Joined {
         channel,
         _as: id.clone(),
@@ -47,6 +50,7 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
 pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
+    assert_channel_id(&channel)?;
 
     ctx.registry
         .leave(session.app_id(), &channel, conn_id)
@@ -64,6 +68,7 @@ pub(super) async fn set_presence(
     ctx: &Ctx<'_>,
 ) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
+    assert_channel_id(&channel)?;
 
     if let Err(e) = ctx
         .registry
@@ -78,4 +83,50 @@ pub(super) async fn set_presence(
     }
 
     Ok(())
+}
+
+fn assert_channel_id(channel: &str) -> Result<(), Exit> {
+    if is_channel_id(channel) {
+        return Ok(());
+    }
+
+    Err(Exit::close(
+        StatusCode::UnsupportedData,
+        anyhow!("peer sent a channel id the node never gives out"),
+    ))
+}
+
+/// Whether `channel` is 22 characters of base64url, the shape of every channel id.
+fn is_channel_id(channel: &str) -> bool {
+    channel.len() == CHANNEL_ID_LEN
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_channel_id;
+
+    #[test]
+    fn an_id_is_22_characters_of_base64url() {
+        assert!(is_channel_id("T0nMGF0mGukMGIjoa3GBYQ"));
+        assert!(is_channel_id("abc-_ABC0123456789xyzA"));
+    }
+
+    #[test]
+    fn anything_else_is_not_an_id() {
+        for channel in [
+            "",
+            "canvas:42",
+            "T0nMGF0mGukMGIjoa3GBY",
+            "T0nMGF0mGukMGIjoa3GBYQA",
+            "T0nMGF0mGukMGIjoa3GB+Q",
+            "T0nMGF0mGukMGIjoa3GB/Q",
+            "T0nMGF0mGukMGIjoa3GB=Q",
+            "T0nMGF0mGukMGIjoa3GéQ",
+        ] {
+            assert!(!is_channel_id(channel), "{channel:?}");
+        }
+    }
 }
