@@ -132,7 +132,7 @@ impl TestServer {
             .unwrap();
 
         let hash: HashMap<String, String> =
-            redis.hgetall(format!("ch:app:{channel_id}")).await.unwrap();
+            redis.hgetall(format!("ch.app.{channel_id}")).await.unwrap();
 
         hash.into_iter()
             .map(|(conn_id, presence)| (conn_id, serde_json::from_str(&presence).unwrap()))

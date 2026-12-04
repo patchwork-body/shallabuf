@@ -106,7 +106,7 @@ impl Channels {
     async fn leave(&mut self, app_id: &str, channel_id: &str, conn_id: &ConnId) -> bool {
         self.unlist(channel_id, conn_id);
 
-        let subject = channel_subject(app_id, channel_id);
+        let subject = channel_address(app_id, channel_id);
 
         let Some(channel) = self.by_subject.get(&subject) else {
             return false;
@@ -139,7 +139,7 @@ impl Channels {
         channel_id: &str,
         subscribers: &Arc<Mutex<HashMap<ConnId, Subscriber>>>,
     ) {
-        let subject = channel_subject(app_id, channel_id);
+        let subject = channel_address(app_id, channel_id);
 
         let is_same_channel = self
             .by_subject
@@ -216,7 +216,7 @@ impl Registry {
         disconnect_token: CancellationToken,
         on_subscribed: impl FnOnce(), // called once the subscription has been sent to NATS and before any updates queued
     ) -> anyhow::Result<()> {
-        let subject = channel_subject(app_id, channel_id);
+        let subject = channel_address(app_id, channel_id);
         let subscriber = Subscriber {
             outbox,
             disconnect_token,
@@ -363,14 +363,14 @@ impl Registry {
             return Err(SetPresenceError::TooLarge { size, max });
         }
 
-        let subject = channel_subject(app_id, channel_id);
+        let address = channel_address(app_id, channel_id);
 
         let subscribers = self
             .channels
             .lock()
             .await
             .by_subject
-            .get(&subject)
+            .get(&address)
             .map(|channel| Arc::clone(&channel.subscribers))
             .ok_or(SetPresenceError::NotAMember)?;
 
@@ -384,8 +384,6 @@ impl Registry {
             .presence
             .as_ref()
             .map_or(1, |presence| presence.version + 1);
-
-        let key = channel_key(app_id, channel_id);
 
         let record = PresenceRecord {
             version,
@@ -403,13 +401,13 @@ impl Registry {
         // bounding the whole command also bounds waiting for a reconnect
         timeout(
             self.config.redis.command_timeout(),
-            redis.hset::<_, _, _, ()>(&key, conn_id.to_string(), record),
+            redis.hset::<_, _, _, ()>(&address, conn_id.to_string(), record),
         )
         .await
         .with_context(|| {
-            format!("no reply from Redis within the command timeout, writing to {key}")
+            format!("no reply from Redis within the command timeout, writing to {address}")
         })
-        .and_then(|reply| reply.with_context(|| format!("writing to {key}")))
+        .and_then(|reply| reply.with_context(|| format!("writing to {address}")))
         .map_err(SetPresenceError::Unstored)?;
 
         // the subscriber is removed only by this connection's own `leave` or close,
@@ -434,7 +432,7 @@ impl Registry {
             .await;
 
         if had_presence {
-            self.delete_presences(&[channel_key(app_id, channel_id)], conn_id)
+            self.delete_presences(&[channel_address(app_id, channel_id)], conn_id)
                 .await;
         }
     }
@@ -451,7 +449,7 @@ impl Registry {
 
         for channel_id in channel_ids {
             if channels.leave(app_id, &channel_id, conn_id).await {
-                keys.push(channel_key(app_id, &channel_id));
+                keys.push(channel_address(app_id, &channel_id));
             }
         }
 
@@ -497,11 +495,6 @@ impl Registry {
     }
 }
 
-fn channel_subject(app_id: &str, channel_id: &str) -> String {
+fn channel_address(app_id: &str, channel_id: &str) -> String {
     format!("ch.{app_id}.{channel_id}")
-}
-
-/// The hash holding a copy of every presence in the channel.
-fn channel_key(app_id: &str, channel_id: &str) -> String {
-    format!("ch:{app_id}:{channel_id}")
 }
