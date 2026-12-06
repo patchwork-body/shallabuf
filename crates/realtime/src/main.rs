@@ -1,11 +1,13 @@
+use std::sync::Arc;
+
 use anyhow::Context;
 use bootstrap::shutdown_listener;
 use dotenvy::dotenv;
 use realtime::{
     auth::jwks,
     config::Config,
-    nats, redis,
-    server::{Registry, WsServer},
+    nats,
+    server::{RedisStorage, Registry, WsServer},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -45,11 +47,11 @@ async fn run() -> anyhow::Result<()> {
     let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
     let (nats, nats_events) = nats::connect(&config.nats).await?;
     let nats_watcher = nats::ConnectionWatcher::new(nats_events);
-    let redis = redis::connect(&config.redis).await?;
+    let storage = Arc::new(RedisStorage::connect(&config.redis).await?);
     let keyring = refresh_loop.keyring();
 
     let shutdown_token = CancellationToken::new();
-    let registry = Registry::new(nats, redis, config, shutdown_token.clone());
+    let registry = Registry::new(nats, storage, config, shutdown_token.clone());
     let shutdown = shutdown_listener(shutdown_token.clone())?;
     let server = WsServer::bind(&config.server).await?;
 

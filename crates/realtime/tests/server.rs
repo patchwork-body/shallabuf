@@ -28,6 +28,17 @@ const CANVAS: &str = "canvas:42";
 const CANVAS_ID: &str = "T0nMGF0mGukMGIjoa3GBYQ";
 const CANVAS_SUBJECT: &str = "ch.app.T0nMGF0mGukMGIjoa3GBYQ";
 
+/// The longest channel name whose `joined` fits the default 64 KiB message limit.
+fn largest_joinable_channel() -> String {
+    let envelope = to_message(&OutgoingMessage::Joined {
+        channel: String::new(),
+        _as: CANVAS_ID.to_owned(),
+    })
+    .len();
+
+    "x".repeat(64 * 1024 - envelope)
+}
+
 /// Connects and authenticates.
 async fn client(server: &TestServer) -> TestClient {
     let mut ws = server.connect().await.unwrap();
@@ -159,7 +170,7 @@ async fn leaving_a_channel_never_joined_is_answered_with_left() {
 }
 
 #[tokio::test]
-async fn the_last_member_leaving_ends_the_subscription() {
+async fn last_member_leaving_ends_the_subscription() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
@@ -194,13 +205,13 @@ async fn closing_a_connection_leaves_its_channels() {
 }
 
 #[tokio::test]
-async fn member_that_stops_reading_is_dropped_and_the_others_keep_receiving() {
+async fn member_that_stops_reading_never_holds_up_the_others() {
     const MESSAGES: usize = 1000;
 
     let server = TestServer::start_with(&[
         ("SERVER_MAX_OUTBOX_MESSAGES", "32"),
-        // only a full outbox may drop the slow member in time, not a write timing out
-        ("SERVER_SEND_TIMEOUT_SECS", "60"),
+        // well within the 1000 updates' run, which is paced at a millisecond or more each
+        ("SERVER_SEND_TIMEOUT_SECS", "0.5"),
     ])
     .await;
 
@@ -238,7 +249,8 @@ async fn member_that_stops_reading_is_dropped_and_the_others_keep_receiving() {
 
     let mut fast = reader.await.unwrap();
 
-    // never read from: if it were still a member, the channel would outlive the fast member leaving
+    // dropped once a write to its socket timed out:
+    // if it were still a member, the channel would outlive the fast member leaving
     fast.leave(&canvas).await;
     server.wait_for_subscriptions(CANVAS_SUBJECT, 0).await;
 
@@ -325,6 +337,291 @@ async fn joining_a_channel_again_keeps_the_presence() {
 }
 
 #[tokio::test]
+async fn joining_sends_joined_then_every_presence() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    bob.set_presence(&canvas, json!({"n": 2})).await;
+    // answered only after the writes before them: a connection handles one message at a time
+    alice.leave(&format!("{:022}", 0)).await;
+    bob.leave(&format!("{:022}", 0)).await;
+    let mut carol = client(&server).await;
+
+    carol.join(CANVAS).await;
+    let mut snapshot = carol.presences_arrived(2).await;
+
+    let mut expected: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_iter()
+        .map(|(conn_id, record)| {
+            json!({
+                "type": "presence_arrived",
+                "channel": canvas,
+                "from": {"userId": "user", "connId": conn_id},
+                "payload": record["payload"],
+            })
+        })
+        .collect();
+
+    let by_conn_id = |msg: &serde_json::Value| msg["from"]["connId"].to_string();
+    snapshot.sort_by_key(by_conn_id);
+    expected.sort_by_key(by_conn_id);
+
+    assert_eq!(snapshot, expected);
+    carol.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn snapshot_larger_than_the_outbox_arrives_in_full() {
+    const MEMBERS: usize = 4;
+
+    let server = TestServer::start_with(&[
+        ("SERVER_MAX_OUTBOX_MESSAGES", "2"),
+        ("SERVER_MAX_FRAME_KIB", "1"),
+        ("SERVER_MAX_MESSAGE_KIB", "1"),
+    ])
+    .await;
+    // open until the snapshot is read: closing a connection deletes its presence
+    let mut members = Vec::new();
+
+    for n in 0..MEMBERS {
+        let mut ws = client(&server).await;
+        let canvas = ws.join(CANVAS).await;
+        ws.presences_arrived(n).await;
+        // two of them pass the message limit: the snapshot takes more WebSocket messages than the outbox holds
+        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(600) }))
+            .await;
+        // answered only after the write before it: a connection handles one message at a time
+        ws.leave(&format!("{:022}", 0)).await;
+        members.push(ws);
+    }
+
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+    ws.presences_arrived(MEMBERS).await;
+    drop(members);
+
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn joining_a_channel_again_sends_no_snapshot() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    alice.leave(&format!("{:022}", 0)).await;
+    let mut bob = client(&server).await;
+    bob.join(CANVAS).await;
+    bob.presences_arrived(1).await;
+
+    bob.join(CANVAS).await;
+
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn updates_queued_before_a_reply_come_before_it() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+
+    // holds the node in reading the board's presences, while the canvas update waits in the outbox
+    server.pause_redis(Duration::from_secs(1)).await;
+    ws.send(to_message(&IncomingMessage::Join {
+        channel: "board:7".to_owned(),
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    assert_eq!(ws.next().await, Message::text(r#"{"n":1}"#));
+    let joined: serde_json::Value =
+        serde_json::from_str(ws.next().await.to_text().unwrap()).unwrap();
+    assert_eq!(joined["type"], "joined");
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn updates_published_while_snapshot_is_read_follow_it() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    alice.leave(&format!("{:022}", 0)).await;
+    let mut bob = client(&server).await;
+
+    // holds the node's read of the snapshot, with bob already in the channel
+    server.pause_redis(Duration::from_secs(1)).await;
+    bob.send(to_message(&IncomingMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.publish(CANVAS_SUBJECT, r#"{"n":2}"#).await;
+
+    assert_eq!(
+        bob.next().await,
+        to_message(&OutgoingMessage::Joined {
+            channel: CANVAS.to_owned(),
+            _as: canvas,
+        })
+    );
+    let arrived: serde_json::Value =
+        serde_json::from_str(bob.next().await.to_text().unwrap()).unwrap();
+    assert_eq!(arrived["type"], "presence_arrived");
+    assert_eq!(bob.next().await, Message::text(r#"{"n":2}"#));
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
+    const OUTBOX: usize = 2;
+
+    let server = TestServer::start_with(&[("SERVER_MAX_OUTBOX_MESSAGES", "2")]).await;
+    let mut ws = client(&server).await;
+
+    // holds the node's read of the snapshot, with the connection already in the channel
+    server.pause_redis(Duration::from_secs(1)).await;
+    ws.send(to_message(&IncomingMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 1).await;
+
+    // one more than the outbox holds, all held behind the snapshot
+    for n in 0..=OUTBOX {
+        server
+            .publish(CANVAS_SUBJECT, &format!(r#"{{"n":{n}}}"#))
+            .await;
+    }
+
+    ws.assert_dropped_after_queued().await;
+}
+
+#[tokio::test]
+async fn channel_name_too_long_for_joined_closes_connection() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    ws.send(to_message(&IncomingMessage::Join {
+        channel: format!("{}x", largest_joinable_channel()),
+    }))
+    .await;
+
+    match ws.next().await {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Unsupported),
+        other => panic!("expected a close frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn updates_over_message_limit_are_skipped() {
+    let server = TestServer::start_with(&[
+        ("SERVER_MAX_FRAME_KIB", "1"),
+        ("SERVER_MAX_MESSAGE_KIB", "1"),
+    ])
+    .await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+
+    let padding = "x".repeat(1024);
+    server
+        .publish(CANVAS_SUBJECT, &format!(r#"{{"padding":"{padding}"}}"#))
+        .await;
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    assert_eq!(ws.next().await, Message::text(r#"{"n":1}"#));
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+#[ignore = "replies are sent one message per frame until batching returns"]
+async fn presences_are_batched_within_the_message_limit() {
+    const MEMBERS: usize = 6;
+    const LIMIT: usize = 1024;
+
+    let server = TestServer::start_with(&[
+        ("SERVER_MAX_FRAME_KIB", "1"),
+        ("SERVER_MAX_MESSAGE_KIB", "1"),
+    ])
+    .await;
+    // open until the presences are read: closing a connection deletes its presence
+    let mut members = Vec::new();
+
+    for n in 0..MEMBERS {
+        let mut ws = client(&server).await;
+        let canvas = ws.join(CANVAS).await;
+        ws.presences_arrived(n).await;
+        // about a third of the limit once sent as a `presence_arrived`
+        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(200) }))
+            .await;
+        // answered only after the write before it: a connection handles one message at a time
+        ws.leave(&format!("{:022}", 0)).await;
+        members.push(ws);
+    }
+
+    let mut ws = client(&server).await;
+    ws.send(to_message(&IncomingMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+
+    let mut batches = Vec::new();
+    let mut received = Vec::new();
+
+    while received.len() < 1 + MEMBERS {
+        let frame = ws.next_frame().await;
+        let text = frame.to_text().unwrap().to_owned();
+
+        assert!(text.len() <= LIMIT, "{} bytes: {text}", text.len());
+
+        match serde_json::from_str::<serde_json::Value>(&text).unwrap() {
+            serde_json::Value::Array(msgs) => {
+                batches.push(msgs.len());
+                received.extend(msgs);
+            }
+            msg => received.push(msg),
+        }
+    }
+
+    drop(members);
+
+    assert!(
+        batches.iter().any(|&len| len > 1),
+        "no message shared a batch: {batches:?}"
+    );
+    assert_eq!(received[0]["type"], "joined");
+    assert!(
+        received[1..]
+            .iter()
+            .all(|msg| msg["type"] == "presence_arrived"),
+        "{received:?}"
+    );
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn joining_while_redis_is_away_drops_the_connection() {
+    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
+    let mut ws = client(&server).await;
+
+    server.redis.unwrap().remove().await;
+    ws.send(to_message(&IncomingMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+
+    ws.assert_dropped().await;
+}
+
+#[tokio::test]
 async fn leaving_a_channel_deletes_the_presence() {
     let server = TestServer::start().await;
     let mut alice = client(&server).await;
@@ -374,7 +671,7 @@ async fn closing_a_connection_deletes_its_presences() {
 
 #[tokio::test]
 async fn leaving_while_redis_is_away_is_answered_with_left() {
-    let server = TestServer::start_with(&[("REDIS_COMMAND_TIMEOUT_SECS", "1")]).await;
+    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
     ws.set_presence(&canvas, json!({"n": 1})).await;
@@ -388,7 +685,7 @@ async fn leaving_while_redis_is_away_is_answered_with_left() {
 
 #[tokio::test]
 async fn set_presence_without_redis_drops_connection() {
-    let server = TestServer::start_with(&[("REDIS_COMMAND_TIMEOUT_SECS", "1")]).await;
+    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
 
@@ -615,15 +912,9 @@ async fn non_reading_client_does_not_block_shutdown() {
     let (mut tx, _rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    // a `join` answered by a `joined` at the 64 KiB message limit
     let request = to_message(&IncomingMessage::Join {
-        channel: "x".repeat(
-            64 * 1024
-                - to_message(&IncomingMessage::Join {
-                    channel: String::new(),
-                })
-                .len(),
-        ),
+        channel: largest_joinable_channel(),
     });
     let mut stalled = false;
 
@@ -663,29 +954,23 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
     let (mut tx, mut rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    // a `join` answered by a `joined` at the 64 KiB message limit
     let request = to_message(&IncomingMessage::Join {
-        channel: "x".repeat(
-            64 * 1024
-                - to_message(&IncomingMessage::Join {
-                    channel: String::new(),
-                })
-                .len(),
-        ),
+        channel: largest_joinable_channel(),
     });
-    let mut stalled = false;
+    let mut stuck = false;
 
     for _ in 0..1000 {
-        if timeout(Duration::from_millis(200), tx.send(request.clone()))
-            .await
-            .is_err()
-        {
-            stalled = true;
+        if !matches!(
+            timeout(Duration::from_millis(200), tx.send(request.clone())).await,
+            Ok(Ok(()))
+        ) {
+            stuck = true;
             break;
         }
     }
 
-    assert!(stalled, "buffers never filled; server never got stuck");
+    assert!(stuck, "buffers never filled; server never got stuck");
 
     // don't read yet: draining now would unstick the server's send and it'd (rightly) keep us
     tokio::time::sleep(send_timeout * 2).await;
@@ -713,29 +998,23 @@ async fn new_connections_are_refused_while_draining() {
     server.authenticate(&mut ws).await;
 
     let (mut tx, _rx) = ws.split();
-    // a `join` at the 64 KiB message limit, answered by a `joined` just as large
+    // a `join` answered by a `joined` at the 64 KiB message limit
     let request = to_message(&IncomingMessage::Join {
-        channel: "x".repeat(
-            64 * 1024
-                - to_message(&IncomingMessage::Join {
-                    channel: String::new(),
-                })
-                .len(),
-        ),
+        channel: largest_joinable_channel(),
     });
-    let mut stalled = false;
+    let mut stuck = false;
 
     for _ in 0..1000 {
-        if timeout(Duration::from_millis(200), tx.send(request.clone()))
-            .await
-            .is_err()
-        {
-            stalled = true;
+        if !matches!(
+            timeout(Duration::from_millis(200), tx.send(request.clone())).await,
+            Ok(Ok(()))
+        ) {
+            stuck = true;
             break;
         }
     }
 
-    assert!(stalled, "buffers never filled; server never got stuck");
+    assert!(stuck, "buffers never filled; server never got stuck");
 
     server.shutdown.cancel();
 

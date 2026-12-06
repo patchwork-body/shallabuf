@@ -3,8 +3,6 @@ mod channel;
 
 use anyhow::anyhow;
 use jose::verifying::KeySet;
-use tokio_tungstenite::tungstenite::Utf8Bytes;
-use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
@@ -12,9 +10,9 @@ use crate::{
     server::{
         auth_state::AuthState,
         channels::registry::Registry,
-        conn_id::ConnId,
-        connection::Outbox,
+        connection::ConnId,
         exit::Exit,
+        outbox::Outbox,
         protocol::{IncomingMessage, OutgoingMessage, StatusCode, ToStatusCode},
     },
 };
@@ -40,11 +38,8 @@ pub(super) struct Ctx<'a> {
     /// The channels this node follows.
     pub(super) registry: &'a Registry,
 
-    /// Response messages queue.
-    pub(super) outbox: Outbox,
-
-    /// Drops this connection.
-    pub(super) disconnect_token: CancellationToken,
+    /// Where replies wait to be sent to the client.
+    pub(super) outbox: &'a Outbox,
 }
 
 impl<'a> Ctx<'a> {
@@ -52,38 +47,20 @@ impl<'a> Ctx<'a> {
         auth_state: &'a mut AuthState,
         keyring: &'a Keyring,
         registry: &'a Registry,
-        outbox: Outbox,
-        disconnect_token: CancellationToken,
+        outbox: &'a Outbox,
     ) -> Self {
         Self {
             auth_state,
             keyring,
             registry,
             outbox,
-            disconnect_token,
-        }
-    }
-
-    pub(super) fn reply(&self, msg: &OutgoingMessage) {
-        let queued = match serde_json::to_string(msg) {
-            Ok(json) => self
-                .outbox
-                .try_send(Utf8Bytes::from(json))
-                .map_err(|e| anyhow!("queueing a reply: {e}")),
-
-            Err(e) => Err(anyhow!(e).context("serializing a reply")),
-        };
-
-        if let Err(e) = queued {
-            debug!("disconnecting: {e:#}");
-            self.disconnect_token.cancel();
         }
     }
 }
 
 pub(super) async fn route(msg: IncomingMessage, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
     match msg {
-        IncomingMessage::Auth { token } => auth::auth(&token, ctx),
+        IncomingMessage::Auth { token } => auth::auth(&token, ctx).await,
         IncomingMessage::Join { channel } => channel::join(channel, ctx).await,
         IncomingMessage::Leave { channel } => channel::leave(channel, ctx).await,
         IncomingMessage::PresenceSet { channel, payload } => {
@@ -92,7 +69,7 @@ pub(super) async fn route(msg: IncomingMessage, ctx: &mut Ctx<'_>) -> Result<(),
     }
 }
 
-pub(super) fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(), Exit> {
+pub(super) async fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(), Exit> {
     match &mut *ctx.auth_state {
         AuthState::WaitingRoom => Ok(()),
         AuthState::PendingToken(token) => match Session::authenticate(token, keys) {
@@ -102,7 +79,7 @@ pub(super) fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(), Exit>
                     pending_token: None,
                     conn_id: ConnId::new(),
                 };
-                ctx.reply(&OutgoingMessage::AuthSuccess);
+                ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
 
                 Ok(())
             }
@@ -121,7 +98,8 @@ pub(super) fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(), Exit>
                 .map(|token| session.renew(&token, keys))
             {
                 Some(Ok(())) => {
-                    ctx.reply(&OutgoingMessage::AuthSuccess);
+                    ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
+
                     return Ok(());
                 }
                 Some(Err(e)) => {
@@ -142,7 +120,7 @@ pub(super) fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(), Exit>
             }
 
             if let Some(reply) = reply {
-                ctx.reply(&reply);
+                ctx.outbox.send(&reply).await?;
             }
 
             Ok(())

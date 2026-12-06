@@ -6,13 +6,13 @@ use crate::{
     auth::session::{RenewError, Session},
     server::{
         auth_state::AuthState,
-        conn_id::ConnId,
+        connection::ConnId,
         exit::Exit,
         protocol::{OutgoingMessage, ToStatusCode},
     },
 };
 
-pub(super) fn auth(token: &str, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
+pub(super) async fn auth(token: &str, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
     match ctx.auth_state {
         AuthState::WaitingRoom | AuthState::PendingToken(_) => {
             let keys = ctx.keyring.current();
@@ -25,14 +25,14 @@ pub(super) fn auth(token: &str, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
                         conn_id: ConnId::new(),
                     };
 
-                    ctx.reply(&OutgoingMessage::AuthSuccess);
+                    ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
 
                     Ok(())
                 }
                 Err(VerifyError::UnknownKey) => {
                     *ctx.auth_state = AuthState::PendingToken(String::from(token));
                     ctx.keyring.request_refresh();
-                    ctx.reply(&OutgoingMessage::AuthPending);
+                    ctx.outbox.send(&OutgoingMessage::AuthPending).await?;
 
                     Ok(())
                 }
@@ -52,18 +52,20 @@ pub(super) fn auth(token: &str, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
             match session.renew(token, &keys) {
                 Ok(()) => {
                     *pending_token = None;
-                    ctx.reply(&OutgoingMessage::AuthSuccess);
+                    ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
                 }
                 Err(RenewError::Verify(VerifyError::UnknownKey)) => {
                     *pending_token = Some(String::from(token));
                     ctx.keyring.request_refresh();
-                    ctx.reply(&OutgoingMessage::AuthPending);
+                    ctx.outbox.send(&OutgoingMessage::AuthPending).await?;
                 }
                 Err(e) => {
                     debug!("renewal rejected: {e}");
-                    ctx.reply(&OutgoingMessage::AuthError {
-                        code: e.to_status_code().code(),
-                    });
+                    ctx.outbox
+                        .send(&OutgoingMessage::AuthError {
+                            code: e.to_status_code().code(),
+                        })
+                        .await?;
                 }
             }
 

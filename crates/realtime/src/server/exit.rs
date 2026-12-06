@@ -1,4 +1,4 @@
-use crate::server::{protocol::StatusCode, transport::SendError};
+use crate::server::{outbox, protocol::StatusCode, transport::SendError};
 
 /// How a connection ends.
 pub(super) enum Exit {
@@ -39,5 +39,11 @@ impl From<SendError> for Exit {
             // a serialization failure is our bug, nothing the client can act on
             SendError::Failed(_) | SendError::TimedOut => Self::Drop(e.into()),
         }
+    }
+}
+
+impl From<outbox::SendError> for Exit {
+    fn from(e: outbox::SendError) -> Self {
+        Self::Drop(anyhow::Error::from(e).context("queueing a message"))
     }
 }

@@ -42,12 +42,25 @@ pub enum OutgoingMessage {
     Left {
         channel: String,
     },
+    PresenceArrived {
+        channel: String,
+        from: PresenceOwner,
+        payload: Value,
+    },
     /// A request on `channel` was refused; the connection carries on.
     Error {
         channel: String,
         code: ErrorCode,
         message: String,
     },
+}
+
+/// The connection a presence belongs to, and its user.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceOwner {
+    pub user_id: String,
+    pub conn_id: String,
 }
 
 /// Why a request on a channel was refused.
@@ -163,18 +176,20 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{ErrorCode, IncomingMessage, OutgoingMessage, StatusCode, ToStatusCode};
+    use super::{
+        ErrorCode, IncomingMessage, OutgoingMessage, PresenceOwner, StatusCode, ToStatusCode,
+    };
     use crate::auth::session::RenewError;
 
     #[test]
-    fn auth_error_has_the_wire_format_the_sdk_reads() {
+    fn auth_error_serialization() {
         let json = serde_json::to_string(&OutgoingMessage::AuthError { code: 4003 }).unwrap();
 
         assert_eq!(json, r#"{"type":"auth_error","code":4003}"#);
     }
 
     #[test]
-    fn error_has_the_wire_format_the_sdk_reads() {
+    fn error_serialization() {
         let json = serde_json::to_string(&OutgoingMessage::Error {
             channel: String::new(),
             code: ErrorCode::InvalidChannelName,
@@ -189,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn joined_has_the_wire_format_the_sdk_reads() {
+    fn joined_serialization() {
         let json = serde_json::to_string(&OutgoingMessage::Joined {
             channel: "canvas:42".to_owned(),
             _as: "T0nMGF0mGukMGIjoa3GBYQ".to_owned(),
@@ -199,6 +214,24 @@ mod tests {
         assert_eq!(
             json,
             r#"{"type":"joined","channel":"canvas:42","as":"T0nMGF0mGukMGIjoa3GBYQ"}"#
+        );
+    }
+
+    #[test]
+    fn presence_arrived_serialization() {
+        let json = serde_json::to_string(&OutgoingMessage::PresenceArrived {
+            channel: "T0nMGF0mGukMGIjoa3GBYQ".to_owned(),
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            },
+            payload: json!({"a": 1}),
+        })
+        .unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"type":"presence_arrived","channel":"T0nMGF0mGukMGIjoa3GBYQ","from":{"userId":"user","connId":"AAAAAAAAAAAAAAAAAAAAAA"},"payload":{"a":1}}"#
         );
     }
 
@@ -233,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_have_the_wire_names_the_sdk_reads() {
+    fn error_codes_serialization() {
         for (code, name) in [
             (ErrorCode::InvalidChannelName, "invalid_channel_name"),
             (ErrorCode::LimitExceeded, "limit_exceeded"),

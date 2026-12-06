@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_reconnect_within_the_grace_period_keeps_the_node_running() {
+    async fn reconnect_within_the_grace_period_keeps_the_node_running() {
         let shutdown_token = CancellationToken::new();
         let (events, handle) = watcher(&shutdown_token);
 
@@ -227,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_closed_client_is_fatal_at_once() {
+    async fn closed_client_is_fatal_at_once() {
         let shutdown_token = CancellationToken::new();
         let (events, handle) = watcher(&shutdown_token);
         let started = Instant::now();

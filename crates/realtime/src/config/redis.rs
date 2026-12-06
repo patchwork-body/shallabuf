@@ -24,12 +24,9 @@ pub struct RedisConfig {
     )]
     connect_timeout: NonZeroDuration, // REDIS_CONNECT_TIMEOUT_SECS
 
-    /// How long one command may take, including waiting for a reconnect.
-    #[serde(
-        rename = "command_timeout_secs",
-        deserialize_with = "cfg::deserialize_secs"
-    )]
-    command_timeout: NonZeroDuration, // REDIS_COMMAND_TIMEOUT_SECS
+    /// How long one call to Redis may take, including waiting for a reconnect.
+    #[serde(rename = "timeout_secs", deserialize_with = "cfg::deserialize_secs")]
+    timeout: NonZeroDuration, // REDIS_TIMEOUT_SECS
 }
 
 impl RedisConfig {
@@ -41,8 +38,8 @@ impl RedisConfig {
         self.connect_timeout.get()
     }
 
-    pub const fn command_timeout(&self) -> Duration {
-        self.command_timeout.get()
+    pub const fn timeout(&self) -> Duration {
+        self.timeout.get()
     }
 }
 
@@ -51,7 +48,7 @@ impl fmt::Debug for RedisConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisConfig")
             .field("connect_timeout", &self.connect_timeout)
-            .field("command_timeout", &self.command_timeout)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -90,13 +87,13 @@ mod tests {
         let config = create_config(&[
             ("REDIS_URL", "redis://redis.internal:6379"),
             ("REDIS_CONNECT_TIMEOUT_SECS", "2.5"),
-            ("REDIS_COMMAND_TIMEOUT_SECS", "0.5"),
+            ("REDIS_TIMEOUT_SECS", "0.5"),
         ])
         .unwrap();
 
         assert_eq!(config.url(), "redis://redis.internal:6379");
         assert_eq!(config.connect_timeout(), Duration::from_millis(2500));
-        assert_eq!(config.command_timeout(), Duration::from_millis(500));
+        assert_eq!(config.timeout(), Duration::from_millis(500));
     }
 
     #[test]
@@ -125,7 +122,7 @@ mod tests {
     #[test]
     fn rejects_durations_that_are_not_durations() {
         for value in ["0", "-1", "inf", "NaN", "ten"] {
-            for var in ["REDIS_CONNECT_TIMEOUT_SECS", "REDIS_COMMAND_TIMEOUT_SECS"] {
+            for var in ["REDIS_CONNECT_TIMEOUT_SECS", "REDIS_TIMEOUT_SECS"] {
                 assert!(
                     create_config(&[(var, value)]).is_err(),
                     "{var}={value}: expected an error"
@@ -139,7 +136,7 @@ mod tests {
         for var in [
             "REDIS_URL",
             "REDIS_CONNECT_TIMEOUT_SECS",
-            "REDIS_COMMAND_TIMEOUT_SECS",
+            "REDIS_TIMEOUT_SECS",
         ] {
             let result = testkit::with_test_env!(&[], || {
                 temp_env::with_var_unset(var, || load_config::<RedisConfig>("REDIS"))
