@@ -1,11 +1,15 @@
+mod conn_id;
+
 use std::panic::AssertUnwindSafe;
 
 use anyhow::anyhow;
 use futures_util::FutureExt;
-use tokio::{net::TcpStream, sync::mpsc, time::Instant};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message, Utf8Bytes, error::CapacityError};
+use tokio::{net::TcpStream, time::Instant};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message, error::CapacityError};
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use tracing::{debug, error};
+
+pub(super) use conn_id::ConnId;
 
 use crate::{
     auth::jwks::Keyring,
@@ -14,14 +18,12 @@ use crate::{
         auth_state::AuthState,
         channels::registry::Registry,
         exit::Exit,
+        outbox::{self, Inbox, Outbox},
         protocol::{IncomingMessage, StatusCode},
         router::{self, Ctx},
-        transport::Transport,
+        transport::{Reader, Transport, Writer},
     },
 };
-
-/// Where messages for one connection wait to be sent.
-pub(super) type Outbox = mpsc::Sender<Utf8Bytes>;
 
 pub(super) async fn handle_connection(
     stream: TcpStream,
@@ -30,19 +32,30 @@ pub(super) async fn handle_connection(
     registry: &Registry,
     shutdown_token: CancellationToken,
 ) -> anyhow::Result<()> {
-    let Some(mut conn) = Transport::accept(stream, config, shutdown_token.clone()).await? else {
+    let Some((reader, mut writer)) =
+        Transport::accept(stream, config, shutdown_token.clone()).await?
+    else {
+        // shutdown started during the handshake: nothing to serve
         return Ok(());
     };
 
     debug!("connection opened");
 
-    let exit = connection_loop(&mut conn, config, keyring, registry, shutdown_token).await;
+    let exit = connection_loop(
+        reader,
+        &mut writer,
+        config,
+        keyring,
+        registry,
+        shutdown_token,
+    )
+    .await;
 
     let outcome = match exit {
         Exit::ClientClosed => Ok(()),
         Exit::Drop(e) => Err(e),
         Exit::Close { code, cause } => {
-            if let Err(e) = conn.close(code).await {
+            if let Err(e) = writer.close(code).await {
                 debug!("{e:#}");
             }
 
@@ -56,82 +69,34 @@ pub(super) async fn handle_connection(
 }
 
 async fn connection_loop(
-    conn: &mut Transport,
+    reader: Reader,
+    writer: &mut Writer,
     config: &'static ServerConfig,
     keyring: &mut Keyring,
     registry: &Registry,
     shutdown_token: CancellationToken,
 ) -> Exit {
-    let period = config.ping_interval();
-    let mut ping_interval = tokio::time::interval_at(Instant::now() + period, period);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_msg_received_at = Instant::now();
     let mut auth_state = AuthState::WaitingRoom;
-    let deadline = Instant::now() + config.waiting_room_timeout();
-    let (outbox, mut inbox) = mpsc::channel(config.max_outbox_messages());
-    let disconnect_token = CancellationToken::new();
+    let (outbox, inbox) = outbox::channel(
+        config.max_outbox_messages(),
+        config.max_message_bytes(),
+        config.send_timeout(),
+    );
 
     let outcome = AssertUnwindSafe(async {
-        loop {
-            tokio::select! {
-                () = shutdown_token.cancelled() => break Exit::restart(),
-                _ = ping_interval.tick() => {
-                    if let Err(e) = conn.send(Message::Ping(Bytes::new())).await {
-                        break Exit::from(e);
-                    }
-                }
-                () = tokio::time::sleep_until(last_msg_received_at + config.peer_timeout()) => {
-                    break Exit::Drop(anyhow!("peer timed out, no data or pong"))
-                }
-                () = tokio::time::sleep_until(match &auth_state {
-                    AuthState::WaitingRoom | AuthState::PendingToken(_) => deadline,
-                    AuthState::Authenticated { session, .. } => session.expires_at(),
-                }) => break match auth_state {
-                    AuthState::WaitingRoom => Exit::close(
-                        StatusCode::AuthTimeout,
-                        anyhow!("no auth message within the waiting room's time limit")
-                    ),
-                    // the client did send a token: it's its key that wasn't found in time
-                    AuthState::PendingToken(_) => Exit::close(
-                        StatusCode::UnknownKey,
-                        anyhow!("the token's key wasn't found within the waiting room's time limit")
-                    ),
-                    AuthState::Authenticated { .. } => Exit::close(
-                        StatusCode::TokenExpired,
-                        anyhow!("token expired without a renewal")
-                    ),
-                },
-                Some(keys) = keyring.changed() => {
-                    let mut ctx = Ctx::new(&mut auth_state, keyring, registry, outbox.clone(), disconnect_token.clone());
-
-                    if let Err(e) = router::keys_changed(&mut ctx, &keys) {
-                        break e;
-                    }
-                }
-                // whoever cancels it logs why
-                () = disconnect_token.cancelled() => {
-                    break Exit::Drop(anyhow!("disconnected by the server"))
-                }
-                Some(text) = inbox.recv() => {
-                    if let Err(e) = conn.send(Message::Text(text)).await {
-                        break Exit::from(e);
-                    }
-                }
-                msg = conn.recv() => {
-                    let mut ctx = Ctx::new(&mut auth_state, keyring, registry, outbox.clone(), disconnect_token.clone());
-
-                    if let Some(exit) = on_received(msg, &mut ctx, &mut last_msg_received_at).await {
-                        break exit;
-                    }
-                }
-            }
+        tokio::select! {
+            exit = reader_loop(reader, config, keyring, registry, &outbox, &mut auth_state, shutdown_token) => exit,
+            exit = writer_loop(writer, inbox, config) => exit,
         }
     })
     .catch_unwind()
     .await;
 
-    // on every way out of the loop, a panic included
-    if let AuthState::Authenticated { session, conn_id, .. } = &auth_state {
+    // on every way out of either loop, a panic included
+    if let AuthState::Authenticated {
+        session, conn_id, ..
+    } = &auth_state
+    {
         registry.leave_all(session.app_id(), conn_id).await;
     }
 
@@ -140,6 +105,87 @@ async fn connection_loop(
         error!("{e:#}");
         Exit::Drop(e)
     })
+}
+
+/// Handles incoming messages and key changes from [`Keyring::changed`].
+/// Ends on timeouts, shutdown or when handling a message or a key change fails.
+async fn reader_loop(
+    mut reader: Reader,
+    config: &'static ServerConfig,
+    keyring: &mut Keyring,
+    registry: &Registry,
+    outbox: &Outbox,
+    auth_state: &mut AuthState,
+    shutdown_token: CancellationToken,
+) -> Exit {
+    let mut last_msg_received_at = Instant::now();
+    let deadline = Instant::now() + config.waiting_room_timeout();
+
+    loop {
+        tokio::select! {
+            () = shutdown_token.cancelled() => break Exit::restart(),
+            () = tokio::time::sleep_until(last_msg_received_at + config.peer_timeout()) => {
+                break Exit::Drop(anyhow!("peer timed out, no data or pong"))
+            }
+            () = tokio::time::sleep_until(match &*auth_state {
+                AuthState::WaitingRoom | AuthState::PendingToken(_) => deadline,
+                AuthState::Authenticated { session, .. } => session.expires_at(),
+            }) => break match &*auth_state {
+                AuthState::WaitingRoom => Exit::close(
+                    StatusCode::AuthTimeout,
+                    anyhow!("no auth message within the waiting room's time limit")
+                ),
+                // the client did send a token: it's its key that wasn't found in time
+                AuthState::PendingToken(_) => Exit::close(
+                    StatusCode::UnknownKey,
+                    anyhow!("the token's key wasn't found within the waiting room's time limit")
+                ),
+                AuthState::Authenticated { .. } => Exit::close(
+                    StatusCode::TokenExpired,
+                    anyhow!("token expired without a renewal")
+                ),
+            },
+            msg = reader.recv() => {
+                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+
+                if let Some(exit) = on_received(msg, &mut ctx, &mut last_msg_received_at).await {
+                    break exit;
+                }
+            }
+            Some(keys) = keyring.changed() => {
+                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+
+                if let Err(e) = router::keys_changed(&mut ctx, &keys).await {
+                    break e;
+                }
+            }
+        }
+    }
+}
+
+/// Sends whatever `inbox` holds to the socket, FIFO.
+/// Ends only when a [`Writer::send`] call fails.
+async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static ServerConfig) -> Exit {
+    let period = config.ping_interval();
+    let mut ping_interval = tokio::time::interval_at(Instant::now() + period, period);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            // pings keep a silent connection alive:
+            // the peer's pongs work as a heartbeat in `reader_loop`
+            _ = ping_interval.tick() => {
+                if let Err(e) = writer.send(Message::Ping(Bytes::new())).await {
+                    break Exit::from(e);
+                }
+            }
+            Some(text) = inbox.recv() => {
+                if let Err(e) = writer.send(Message::Text(text)).await {
+                    break Exit::from(e);
+                }
+            }
+        }
+    }
 }
 
 /// Handles whatever the client sent.

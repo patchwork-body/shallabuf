@@ -48,6 +48,7 @@ libc.workspace = true
 # db.workspace = true
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
 temp-env.workspace = true
 testcontainers-modules.workspace = true
 testkit.workspace = true

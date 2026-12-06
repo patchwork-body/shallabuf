@@ -8,7 +8,7 @@ use super::{Ctx, authenticated};
 use crate::server::{
     channels::registry::SetPresenceError,
     exit::Exit,
-    protocol::{ErrorCode, OutgoingMessage, StatusCode},
+    protocol::{ErrorCode, OutgoingMessage, PresenceOwner, StatusCode},
 };
 
 /// Length of a channel id: 128 bits in base64url without padding.
@@ -18,11 +18,13 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
 
     if channel.is_empty() {
-        ctx.reply(&OutgoingMessage::Error {
-            channel,
-            code: ErrorCode::InvalidChannelName,
-            message: "channel name is empty".to_owned(),
-        });
+        ctx.outbox
+            .send(&OutgoingMessage::Error {
+                channel,
+                code: ErrorCode::InvalidChannelName,
+                message: "channel name is empty".to_owned(),
+            })
+            .await?;
 
         return Ok(());
     }
@@ -34,19 +36,60 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
         _as: id.clone(),
     };
 
+    // pre-check that `joined` message fits our per message limit,
+    // without this check it will be refused after we sourced the snapshot and subscribed to the channel,
+    // therefore it will be a way more cleanup to do.
+    if !ctx.outbox.fits(&joined) {
+        return Err(Exit::close(
+            StatusCode::UnsupportedData,
+            anyhow!("peer sent a channel name too long for its `joined` to fit the message limit"),
+        ));
+    }
+
+    // a connection already in the channel
+    if ctx.registry.is_member(&id, conn_id).await {
+        ctx.outbox.send(&joined).await?;
+        return Ok(());
+    }
+
     ctx.registry
-        .join(
-            session.app_id(),
-            &id,
-            *conn_id,
-            ctx.outbox.clone(),
-            ctx.disconnect_token.clone(),
-            // once NATS has the subscription, and before any update can reach this connection
-            || ctx.reply(&joined),
-        )
+        .join(session.app_id(), &id, *conn_id, ctx.outbox.clone())
         .await
         // NATS failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        .map_err(|e| Exit::Drop(anyhow!(e).context("joining a channel")))
+        .map_err(|e| Exit::Drop(e.context("joining a channel")))?;
+
+    let snapshot = ctx
+        .registry
+        .snapshot(session.app_id(), &id, conn_id)
+        .await
+        // Redis failing is the node's problem too
+        .map_err(|e| Exit::Drop(e.context("reading the channel's snapshot")))?;
+
+    // nothing about the channel comes before its `joined`
+    let mut msgs = vec![joined];
+
+    msgs.extend(
+        snapshot
+            .into_iter()
+            .map(|presence| OutgoingMessage::PresenceArrived {
+                channel: id.clone(),
+                from: PresenceOwner {
+                    user_id: presence.record.user_id,
+                    conn_id: presence.conn_id.to_string(),
+                },
+                payload: presence.record.payload,
+            }),
+    );
+
+    ctx.outbox.send_all(&msgs).await?;
+
+    ctx.registry
+        .start_receiving(session.app_id(), &id, conn_id)
+        .await
+        // the client reads too slowly to take the channel's updates behind its snapshot
+        .map_err(|e| Exit::Drop(e.context("starting to receive a channel")))?;
+
+    Ok(())
 }
 
 pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
@@ -58,7 +101,7 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
         .await;
 
     // behind every update already queued for the channel: nothing about it follows `left`
-    ctx.reply(&OutgoingMessage::Left { channel });
+    ctx.outbox.send(&OutgoingMessage::Left { channel }).await?;
 
     Ok(())
 }
@@ -94,11 +137,13 @@ pub(super) async fn set_presence(
         }
     };
 
-    ctx.reply(&OutgoingMessage::Error {
-        channel,
-        code,
-        message: e.to_string(),
-    });
+    ctx.outbox
+        .send(&OutgoingMessage::Error {
+            channel,
+            code,
+            message: e.to_string(),
+        })
+        .await?;
 
     Ok(())
 }
@@ -127,7 +172,7 @@ mod tests {
     use super::is_channel_id;
 
     #[test]
-    fn an_id_is_22_characters_of_base64url() {
+    fn id_is_22_characters_of_base64url() {
         assert!(is_channel_id("T0nMGF0mGukMGIjoa3GBYQ"));
         assert!(is_channel_id("abc-_ABC0123456789xyzA"));
     }

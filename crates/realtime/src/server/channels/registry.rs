@@ -1,27 +1,26 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     sync::Arc,
 };
 
 use anyhow::{Context, bail};
 use async_nats::connection::State;
 use futures_util::StreamExt;
-use redis::{AsyncCommands, aio::ConnectionManager};
-use serde::Serialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::{
-    sync::{Mutex, mpsc::error::TrySendError},
-    time::timeout,
-};
+use tokio::{sync::Mutex, time::timeout};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{debug, warn};
+use tracing::warn;
 
+use super::{
+    ChannelAddress,
+    storage::{self, PresenceRecord, PresenceStorage},
+    subscribers::{Delivery, Presence, Subscriber, Subscribers},
+};
 use crate::{
     config::Config,
-    server::{conn_id::ConnId, connection::Outbox},
+    server::{connection::ConnId, outbox::Outbox},
 };
 
 /// Why a presence write failed.
@@ -38,45 +37,17 @@ pub(in crate::server) enum SetPresenceError {
     Unstored(#[source] anyhow::Error),
 }
 
-/// A connection's own state in a channel.
-#[derive(Debug)]
-struct Presence {
-    /// Starts at 1.
-    version: u64,
-
-    /// The JSON object, serialized.
-    #[expect(
-        dead_code,
-        reason = "held for broadcasting and snapshots, which read it"
-    )]
-    payload: String,
-}
-
-#[derive(Serialize)]
-struct PresenceRecord<'a> {
-    version: u64,
-    user_id: &'a str,
-    payload: &'a Value,
-}
-
-#[derive(Debug)]
-struct Subscriber {
-    outbox: Outbox,
-    disconnect_token: CancellationToken,
-    presence: Option<Presence>,
-}
-
 #[derive(Debug)]
 struct Channel {
     /// Stops the channel's task: on its last local leave, or on node shutdown.
     stop_token: CancellationToken,
-    subscribers: Arc<Mutex<HashMap<ConnId, Subscriber>>>,
+    subscribers: Arc<Subscribers>,
 }
 
 #[derive(Debug)]
 struct Channels {
     /// The channels this node follows, by NATS subject.
-    by_subject: HashMap<String, Channel>,
+    by_subject: HashMap<ChannelAddress, Channel>,
 
     /// The ids of the channels each connection has joined.
     by_conn: HashMap<ConnId, HashSet<String>>,
@@ -106,7 +77,7 @@ impl Channels {
     async fn leave(&mut self, app_id: &str, channel_id: &str, conn_id: &ConnId) -> bool {
         self.unlist(channel_id, conn_id);
 
-        let subject = channel_address(app_id, channel_id);
+        let subject = ChannelAddress::new(app_id, channel_id);
 
         let Some(channel) = self.by_subject.get(&subject) else {
             return false;
@@ -133,13 +104,8 @@ impl Channels {
 
     /// Removes the channel and takes it off every subscriber's list,
     /// unless its subject already belongs to a newer channel.
-    async fn forget(
-        &mut self,
-        app_id: &str,
-        channel_id: &str,
-        subscribers: &Arc<Mutex<HashMap<ConnId, Subscriber>>>,
-    ) {
-        let subject = channel_address(app_id, channel_id);
+    async fn forget(&mut self, app_id: &str, channel_id: &str, subscribers: &Arc<Subscribers>) {
+        let subject = ChannelAddress::new(app_id, channel_id);
 
         let is_same_channel = self
             .by_subject
@@ -159,38 +125,26 @@ impl Channels {
 }
 
 /// The channels this node follows, shared by all its connections.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Registry {
     nats_client: async_nats::Client,
-    redis: ConnectionManager,
+    storage: Arc<dyn PresenceStorage>,
     config: &'static Config,
     shutdown_token: CancellationToken,
     channels: Arc<Mutex<Channels>>,
     task_tracker: TaskTracker,
 }
 
-impl fmt::Debug for Registry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Registry")
-            .field("nats_client", &self.nats_client)
-            .field("config", &self.config)
-            .field("shutdown_token", &self.shutdown_token)
-            .field("channels", &self.channels)
-            .field("task_tracker", &self.task_tracker)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Registry {
     pub fn new(
         nats_client: async_nats::Client,
-        redis: ConnectionManager,
+        storage: Arc<dyn PresenceStorage>,
         config: &'static Config,
         shutdown_token: CancellationToken,
     ) -> Self {
         Self {
             nats_client,
-            redis,
+            storage,
             config,
             shutdown_token,
             channels: Arc::new(Mutex::new(Channels::new())),
@@ -198,7 +152,18 @@ impl Registry {
         }
     }
 
-    /// Adds the connection to the channel.
+    /// Whether the connection is in the channel.
+    pub(in crate::server) async fn is_member(&self, channel_id: &str, conn_id: &ConnId) -> bool {
+        self.channels
+            .lock()
+            .await
+            .by_conn
+            .get(conn_id)
+            .is_some_and(|channel_ids| channel_ids.contains(channel_id))
+    }
+
+    /// Adds the connection to the channel, holding its updates until [`Self::start_receiving`].
+    /// A connection already in the channel keeps its entry.
     ///
     /// # Errors
     ///
@@ -213,26 +178,23 @@ impl Registry {
         channel_id: &str,
         conn_id: ConnId,
         outbox: Outbox,
-        disconnect_token: CancellationToken,
-        on_subscribed: impl FnOnce(), // called once the subscription has been sent to NATS and before any updates queued
     ) -> anyhow::Result<()> {
-        let subject = channel_address(app_id, channel_id);
+        let subject = ChannelAddress::new(app_id, channel_id);
         let subscriber = Subscriber {
             outbox,
-            disconnect_token,
             presence: None,
+            delivery: Delivery::Holding(Vec::new()),
         };
 
         let mut channels = self.channels.lock().await;
 
         if let Some(channel) = channels.by_subject.get(&subject) {
-            // the channel's task needs this lock to fan out,
-            // so no update can come between `on_subscribed` and the insert
-            let mut subscribers = channel.subscribers.lock().await;
-            on_subscribed();
-            // a connection already in the channel keeps its entry
-            subscribers.entry(conn_id).or_insert(subscriber);
-            drop(subscribers);
+            channel
+                .subscribers
+                .lock()
+                .await
+                .entry(conn_id)
+                .or_insert(subscriber);
 
             channels
                 .by_conn
@@ -251,7 +213,7 @@ impl Registry {
         let mut subscription = timeout(self.config.nats.subscribe_timeout(), async {
             let subscription = self
                 .nats_client
-                .subscribe(subject.clone())
+                .subscribe(subject.to_string())
                 .await
                 .with_context(|| format!("subscribing to {subject}"))?;
 
@@ -267,10 +229,8 @@ impl Registry {
         .await
         .with_context(|| format!("subscribing to {subject}: no answer from NATS in time"))??;
 
-        on_subscribed();
-
         let stop_token = self.shutdown_token.child_token();
-        let subscribers = Arc::new(Mutex::new(HashMap::from_iter([(conn_id, subscriber)])));
+        let subscribers = Arc::new(Subscribers::with(conn_id, subscriber));
 
         channels.by_subject.insert(
             subject.clone(),
@@ -290,6 +250,7 @@ impl Registry {
 
         self.task_tracker.spawn({
             let channels = Arc::clone(&self.channels);
+            let max_message_bytes = self.config.server.max_message_bytes();
             let app_id = app_id.to_owned();
             let channel_id = channel_id.to_owned();
 
@@ -313,19 +274,13 @@ impl Registry {
                                 }
                             };
 
-                            for subscriber in subscribers.lock().await.values() {
-                                // already being dropped: it will never read this
-                                if subscriber.disconnect_token.is_cancelled() {
-                                    continue;
-                                }
-
-                                // a skipped update would leave the client out of sync:
-                                // drop it, and it rejoins with a fresh snapshot
-                                if let Err(TrySendError::Full(_)) = subscriber.outbox.try_send(text.clone()) {
-                                    debug!(%subject, "outbox full: dropping a connection that fell behind");
-                                    subscriber.disconnect_token.cancel();
-                                }
+                            // no connection could take it: an outbox refuses a message over the limit
+                            if text.len() > max_message_bytes {
+                                warn!(%subject, size = text.len(), max = max_message_bytes, "NATS update is over the message limit");
+                                continue;
                             }
+
+                            subscribers.deliver(&text, &subject).await;
                         }
                     }
                 }
@@ -335,6 +290,61 @@ impl Registry {
         });
 
         Ok(())
+    }
+
+    /// Queues the updates held for the connection, FIFO,
+    /// then lets fan-out deliver the channel's updates straight to its outbox.
+    /// Call it once the connection's `joined` and snapshot are queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - more updates arrived while holding than the connection's outbox holds;
+    /// - the held updates aren't all queued within the send timeout;
+    /// - the connection has ended;
+    pub(in crate::server) async fn start_receiving(
+        &self,
+        app_id: &str,
+        channel_id: &str,
+        conn_id: &ConnId,
+    ) -> anyhow::Result<()> {
+        let address = ChannelAddress::new(app_id, channel_id);
+
+        let Some(subscribers) = self
+            .channels
+            .lock()
+            .await
+            .by_subject
+            .get(&address)
+            .map(|channel| Arc::clone(&channel.subscribers))
+        else {
+            return Ok(());
+        };
+
+        subscribers
+            .catch_up(conn_id, self.config.server.send_timeout())
+            .await
+    }
+
+    /// Every presence stored for the channel, except the connection's own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage can't read the channel's presences.
+    pub(in crate::server) async fn snapshot(
+        &self,
+        app_id: &str,
+        channel_id: &str,
+        conn_id: &ConnId,
+    ) -> anyhow::Result<Vec<storage::Presence>> {
+        let mut presences = self
+            .storage
+            .all(&ChannelAddress::new(app_id, channel_id))
+            .await?;
+
+        presences.retain(|presence| presence.conn_id != *conn_id);
+
+        Ok(presences)
     }
 
     /// Replaces the connection's presence in the channel, and increments its version.
@@ -363,7 +373,7 @@ impl Registry {
             return Err(SetPresenceError::TooLarge { size, max });
         }
 
-        let address = channel_address(app_id, channel_id);
+        let address = ChannelAddress::new(app_id, channel_id);
 
         let subscribers = self
             .channels
@@ -387,28 +397,15 @@ impl Registry {
 
         let record = PresenceRecord {
             version,
-            user_id,
-            payload: &payload,
+            user_id: user_id.to_owned(),
+            payload,
         };
 
-        let record = serde_json::to_string(&record)
-            .context("serializing the presence")
+        // without the channel's lock, which its fan-out needs for every message
+        self.storage
+            .put(&address, conn_id, &record)
+            .await
             .map_err(SetPresenceError::Unstored)?;
-
-        let mut redis = self.redis.clone();
-
-        // without the channel's lock, which its fan-out needs for every message;
-        // bounding the whole command also bounds waiting for a reconnect
-        timeout(
-            self.config.redis.command_timeout(),
-            redis.hset::<_, _, _, ()>(&address, conn_id.to_string(), record),
-        )
-        .await
-        .with_context(|| {
-            format!("no reply from Redis within the command timeout, writing to {address}")
-        })
-        .and_then(|reply| reply.with_context(|| format!("writing to {address}")))
-        .map_err(SetPresenceError::Unstored)?;
 
         // the subscriber is removed only by this connection's own `leave` or close,
         // which can't run while this write does
@@ -432,7 +429,7 @@ impl Registry {
             .await;
 
         if had_presence {
-            self.delete_presences(&[channel_address(app_id, channel_id)], conn_id)
+            self.delete_presences(&[ChannelAddress::new(app_id, channel_id)], conn_id)
                 .await;
         }
     }
@@ -445,45 +442,29 @@ impl Registry {
             return;
         };
 
-        let mut keys = Vec::new();
+        let mut with_presence = Vec::new();
 
         for channel_id in channel_ids {
             if channels.leave(app_id, &channel_id, conn_id).await {
-                keys.push(channel_address(app_id, &channel_id));
+                with_presence.push(ChannelAddress::new(app_id, &channel_id));
             }
         }
 
         drop(channels);
 
-        self.delete_presences(&keys, conn_id).await;
+        self.delete_presences(&with_presence, conn_id).await;
     }
 
-    /// Deletes the connection's presence from each hash in `keys`, in one round trip.
-    async fn delete_presences(&self, keys: &[String], conn_id: &ConnId) {
-        if keys.is_empty() {
+    /// Deletes the connection's presence from each channel in `channels`.
+    /// A failure is logged and leaves the presences stored:
+    /// the connection is out of the channels either way.
+    async fn delete_presences(&self, channels: &[ChannelAddress], conn_id: &ConnId) {
+        if channels.is_empty() {
             return;
         }
 
-        let field = conn_id.to_string();
-        let mut pipe = redis::pipe();
-
-        for key in keys {
-            pipe.hdel(key, &field).ignore();
-        }
-
-        let mut redis = self.redis.clone();
-
-        // bounding the whole command also bounds waiting for a reconnect
-        let deleted = timeout(
-            self.config.redis.command_timeout(),
-            pipe.query_async::<()>(&mut redis),
-        )
-        .await
-        .context("no reply from Redis within the command timeout")
-        .and_then(|reply| reply.context("deleting from Redis"));
-
-        if let Err(e) = deleted {
-            warn!(%conn_id, ?keys, "presences left in Redis: {e:#}");
+        if let Err(e) = self.storage.delete(channels, conn_id).await {
+            warn!(%conn_id, ?channels, "presences left in storage: {e:#}");
         }
     }
 
@@ -493,8 +474,4 @@ impl Registry {
         self.task_tracker.close();
         self.task_tracker.wait().await;
     }
-}
-
-fn channel_address(app_id: &str, channel_id: &str) -> String {
-    format!("ch.{app_id}.{channel_id}")
 }

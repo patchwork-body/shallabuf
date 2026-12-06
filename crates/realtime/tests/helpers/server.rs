@@ -6,14 +6,14 @@ use jose::{claims::Claims, signing::SigningKey};
 use realtime::{
     auth::jwks,
     config::Config,
-    nats, redis,
+    nats,
     server::{
-        Registry, WsServer,
+        RedisStorage, Registry, WsServer,
         protocol::{IncomingMessage, OutgoingMessage},
     },
 };
 use serde_json::Value;
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use testkit::jwks::gen_signing_key;
 use tokio::{net::TcpStream, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
@@ -83,8 +83,8 @@ impl TestServer {
 
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
-        let redis = redis::connect(&config.redis).await.unwrap();
-        let registry = Registry::new(nats, redis, config, shutdown.clone());
+        let storage = Arc::new(RedisStorage::connect(&config.redis).await.unwrap());
+        let registry = Registry::new(nats, storage, config, shutdown.clone());
 
         let handle = tokio::spawn({
             let shutdown = shutdown.clone();
@@ -137,6 +137,24 @@ impl TestServer {
         hash.into_iter()
             .map(|(conn_id, presence)| (conn_id, serde_json::from_str(&presence).unwrap()))
             .collect()
+    }
+
+    /// Holds every Redis client's commands for `duration`, the node's included.
+    pub(crate) async fn pause_redis(&self, duration: Duration) {
+        let url = &self.redis.as_ref().expect("Redis was removed").url;
+        let mut redis = ::redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+
+        ::redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(duration.as_millis().to_string())
+            .arg("ALL")
+            .query_async::<()>(&mut redis)
+            .await
+            .unwrap();
     }
 
     /// Publishes `payload` on `subject` as another node would, returning once it's sent.
