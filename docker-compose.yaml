@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18
+    image: postgres:18.7
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: secret
@@ -11,18 +11,18 @@ services:
       - postgres_data:/var/lib/postgresql
 
   redis:
-    image: redis:8
+    image: redis:8.12.0
     ports:
       - 6379:6379
     volumes:
       - redis_data:/data
 
   nats:
-    image: nats:2.12
+    image: nats:2.15.3
     ports:
       - "4222:4222" # Client Port
-      - "8222:8222" # Monitoring Port
-    command: ["-js", "-m", "8222"]
+      - "8223:8222" # Monitoring Port (8222 on the host is often taken, e.g. by vaultwarden)
+    command: ["-m", "8222"]
 
 volumes:
   postgres_data:
