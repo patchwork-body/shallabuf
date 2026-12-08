@@ -5,7 +5,6 @@
 >
 > — Martin Thomson and David Schinazi, [*RFC 9413: Maintaining Robust Protocols*](https://www.rfc-editor.org/rfc/rfc9413), 2023
 
-- **Status:** Accepted
 - **Proposed:** 2026-09-28
 - **Accepted:** 2026-10-01
 

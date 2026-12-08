@@ -4,7 +4,6 @@
 >
 > — Joe Armstrong, [*Making reliable distributed systems in the presence of software errors*](https://erlang.org/download/armstrong_thesis_2003.pdf), 2003
 
-- **Status:** Accepted
 - **Proposed:** 2026-09-27
 - **Accepted:** 2026-09-27
 - **Note:** "the platform" is the realtime service, `crates/realtime`.
