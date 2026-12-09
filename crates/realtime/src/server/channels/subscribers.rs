@@ -62,7 +62,7 @@ impl Subscribers {
         self.0.lock().await
     }
 
-    /// Delivers one of the channel's msgs to every subscriber but its `sender`.
+    /// Delivers one of the channel's messages to every subscriber but its `sender`.
     pub(super) async fn deliver(
         &self,
         text: &Utf8Bytes,
@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sender_never_recieve_its_own_message() {
+    async fn sender_never_receives_its_own_message() {
         let (sender_outbox, mut sender_inbox) = outbox::channel(1, MAX_MESSAGE_BYTES, WAIT);
         let (other_outbox, mut other_inbox) = outbox::channel(1, MAX_MESSAGE_BYTES, WAIT);
         let (sender, subscribers) = holding(sender_outbox, &[]);

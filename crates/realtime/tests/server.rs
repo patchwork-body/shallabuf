@@ -440,9 +440,9 @@ async fn snapshot_larger_than_the_outbox_arrives_in_full() {
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
     ws.presences_arrived(MEMBERS).await;
-    drop(members);
 
     ws.assert_nothing_more().await;
+    drop(members);
 }
 
 #[tokio::test]
@@ -721,6 +721,83 @@ async fn leaving_while_redis_is_away_is_answered_with_left() {
 }
 
 #[tokio::test]
+async fn leaving_sends_presence_departed_to_other_members() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    let arrived = bob.presences_arrived(1).await;
+
+    alice.leave(&canvas).await;
+
+    assert_eq!(
+        bob.next().await,
+        to_message(&OutgoingMessage::PresenceDeparted {
+            channel: canvas,
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: arrived[0]["from"]["connId"].as_str().unwrap().to_owned(),
+            },
+        })
+    );
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn closing_connection_sends_presence_departed_to_other_members() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    let arrived = bob.presences_arrived(1).await;
+
+    alice.close().await;
+
+    assert_eq!(
+        bob.next().await,
+        to_message(&OutgoingMessage::PresenceDeparted {
+            channel: canvas,
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: arrived[0]["from"]["connId"].as_str().unwrap().to_owned(),
+            },
+        })
+    );
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn member_without_presence_leaves_without_departing() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.leave(&canvas).await;
+
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn leaving_while_nats_is_away_is_answered_with_left() {
+    let mut server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+    // answered only after the write before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    server.remove_nats().await;
+
+    ws.leave(&canvas).await;
+}
+
+#[tokio::test]
 async fn set_presence_without_redis_drops_connection() {
     let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
@@ -730,6 +807,59 @@ async fn set_presence_without_redis_drops_connection() {
     ws.set_presence(&canvas, json!({"n": 1})).await;
 
     ws.assert_dropped().await;
+}
+
+#[tokio::test]
+async fn first_presence_not_broadcast_is_deleted_with_its_connection() {
+    let mut server = TestServer::start_with(&ONE_SLOT).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    server.remove_nats().await;
+    ws.set_presence(&canvas, json!({"n": 1})).await;
+    ws.assert_dropped().await;
+    // the slot frees once the connection's task ends, after it has left its channels
+    server.connect_when_free().await.unwrap();
+
+    assert!(server.stored_presences(&canvas).await.is_empty());
+}
+
+#[tokio::test]
+async fn closing_connection_sends_presence_departed_in_every_channel() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    let board = alice.join("board:7").await;
+    bob.join(CANVAS).await;
+    bob.join("board:7").await;
+    alice.set_presence(&canvas, json!({"n": 1})).await;
+    alice.set_presence(&board, json!({"n": 1})).await;
+    let arrived = bob.presences_arrived(2).await;
+    let conn_id = arrived[0]["from"]["connId"].as_str().unwrap();
+
+    alice.close().await;
+
+    // departures from different channels have no order between them
+    let mut departed = vec![bob.next().await, bob.next().await];
+    departed.sort_by_key(|msg| msg.to_text().unwrap().to_owned());
+    let mut expected: Vec<_> = [canvas, board]
+        .into_iter()
+        .map(|channel| {
+            to_message(&OutgoingMessage::PresenceDeparted {
+                channel,
+                from: PresenceOwner {
+                    user_id: "user".to_owned(),
+                    conn_id: conn_id.to_owned(),
+                },
+            })
+        })
+        .collect();
+
+    expected.sort_by_key(|msg| msg.to_text().unwrap().to_owned());
+
+    assert_eq!(departed, expected);
+    bob.assert_nothing_more().await;
 }
 
 #[tokio::test]

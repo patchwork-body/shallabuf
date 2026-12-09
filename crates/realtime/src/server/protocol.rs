@@ -47,6 +47,10 @@ pub enum OutgoingMessage {
         from: PresenceOwner,
         payload: Value,
     },
+    PresenceDeparted {
+        channel: String,
+        from: PresenceOwner,
+    },
     /// A request on `channel` was refused; the connection carries on.
     Error {
         channel: String,
@@ -232,6 +236,23 @@ mod tests {
         assert_eq!(
             json,
             r#"{"type":"presence_arrived","channel":"T0nMGF0mGukMGIjoa3GBYQ","from":{"userId":"user","connId":"AAAAAAAAAAAAAAAAAAAAAA"},"payload":{"a":1}}"#
+        );
+    }
+
+    #[test]
+    fn presence_departed_serialization() {
+        let json = serde_json::to_string(&OutgoingMessage::PresenceDeparted {
+            channel: "T0nMGF0mGukMGIjoa3GBYQ".to_owned(),
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            },
+        })
+        .unwrap();
+
+        assert_eq!(
+            json,
+            r#"{"type":"presence_departed","channel":"T0nMGF0mGukMGIjoa3GBYQ","from":{"userId":"user","connId":"AAAAAAAAAAAAAAAAAAAAAA"}}"#
         );
     }
 

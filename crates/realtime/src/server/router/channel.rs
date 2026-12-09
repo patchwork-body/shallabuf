@@ -97,7 +97,7 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     assert_channel_id(&channel)?;
 
     ctx.registry
-        .leave(session.app_id(), &channel, conn_id)
+        .leave(session.app_id(), session.user_id(), &channel, conn_id)
         .await;
 
     // behind every update already queued for the channel: nothing about it follows `left`

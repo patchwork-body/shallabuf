@@ -94,6 +94,25 @@ impl Bus {
         .with_context(|| format!("publishing to {address}: no room in the outgoing queue in time"))?
         .with_context(|| format!("publishing to {address}"))
     }
+
+    /// Waits until every message published so far has been written to NATS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - the node isn't connected to NATS;
+    /// - the NATS client can't write the messages;
+    /// - NATS doesn't answer within the publish timeout;
+    pub(in crate::server) async fn flush(&self) -> anyhow::Result<()> {
+        if self.client.connection_state() != State::Connected {
+            bail!("flushing: not connected to NATS");
+        }
+
+        timeout(self.config.publish_timeout(), self.client.flush())
+            .await
+            .context("flushing: no answer from NATS in time")?
+            .context("flushing")
+    }
 }
 
 fn headers(from: &ConnId) -> HeaderMap {
