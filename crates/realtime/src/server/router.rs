@@ -66,6 +66,9 @@ pub(super) async fn route(msg: IncomingMessage, ctx: &mut Ctx<'_>) -> Result<(),
         IncomingMessage::PresenceSet { channel, payload } => {
             channel::set_presence(channel, payload, ctx).await
         }
+        IncomingMessage::PresencePatch { channel, payload } => {
+            channel::patch_presence(channel, payload, ctx).await
+        }
     }
 }
 

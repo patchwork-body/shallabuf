@@ -1,14 +1,19 @@
 use jose::verifying::VerifyError;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, Unexpected},
+};
+use serde_json::value::RawValue;
+use serde_tag_first::DeserializeTagFirst;
 use tokio_tungstenite::tungstenite::{
     Utf8Bytes,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
-use crate::auth::session::RenewError;
+use crate::{auth::session::RenewError, server::channels::registry::WritePresenceError};
 
-#[derive(Debug, Serialize, Deserialize)]
+/// A client's message: a JSON object whose first key is `type`.
+#[derive(Debug, Serialize, DeserializeTagFirst)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IncomingMessage {
     Auth {
@@ -22,8 +27,28 @@ pub enum IncomingMessage {
     },
     PresenceSet {
         channel: String,
-        payload: Map<String, Value>,
+        #[serde(deserialize_with = "raw_object")]
+        payload: Box<RawValue>,
     },
+    PresencePatch {
+        channel: String,
+        #[serde(deserialize_with = "raw_object")]
+        payload: Box<RawValue>,
+    },
+}
+
+/// A JSON object, kept as its text. When first char is `{` we consider it an object.
+fn raw_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Box<RawValue>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+
+    if raw.get().starts_with('{') {
+        Ok(raw)
+    } else {
+        Err(D::Error::invalid_type(
+            Unexpected::Other(raw.get()),
+            &"a JSON object",
+        ))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -45,7 +70,13 @@ pub enum OutgoingMessage {
     PresenceArrived {
         channel: String,
         from: PresenceOwner,
-        payload: Value,
+        payload: Box<RawValue>,
+    },
+    PresencePatched {
+        channel: String,
+        from: PresenceOwner,
+        /// The patch, as the client wrote it.
+        payload: Box<RawValue>,
     },
     PresenceDeparted {
         channel: String,
@@ -172,18 +203,35 @@ impl ToStatusCode for RenewError {
     }
 }
 
+/// A refused request the client is told about, by its [`ErrorCode`], while its connection carries on.
+pub(crate) trait ToErrorCode {
+    /// `None`: the node failed, not the request, and the connection is dropped.
+    fn to_error_code(&self) -> Option<ErrorCode>;
+}
+
+impl ToErrorCode for WritePresenceError {
+    fn to_error_code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::NotAMember => Some(ErrorCode::NotAMember),
+            Self::TooLarge { .. } => Some(ErrorCode::LimitExceeded),
+            Self::Unstored(_) | Self::Unpublished(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use jose::verifying::VerifyError;
     use jsonwebtoken::errors::ErrorKind;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    use serde_json::{Value, json};
+    use serde_json::value::RawValue;
 
     use super::{
-        ErrorCode, IncomingMessage, OutgoingMessage, PresenceOwner, StatusCode, ToStatusCode,
+        ErrorCode, IncomingMessage, OutgoingMessage, PresenceOwner, StatusCode, ToErrorCode,
+        ToStatusCode,
     };
-    use crate::auth::session::RenewError;
+    use crate::{auth::session::RenewError, server::channels::registry::WritePresenceError};
 
     #[test]
     fn auth_error_serialization() {
@@ -229,7 +277,7 @@ mod tests {
                 user_id: "user".to_owned(),
                 conn_id: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             },
-            payload: json!({"a": 1}),
+            payload: RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap(),
         })
         .unwrap();
 
@@ -267,7 +315,7 @@ mod tests {
         };
 
         assert_eq!(channel, "T0nMGF0mGukMGIjoa3GBYQ");
-        assert_eq!(Value::Object(payload), json!({"a": 1, "b": 2}));
+        assert_eq!(payload.get(), r#"{"b":2,"a":1}"#);
     }
 
     #[test]
@@ -276,13 +324,47 @@ mod tests {
             r#"{"type":"echo","data":"hello"}"#,
             r#"{"type":"join"}"#,
             r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":42}"#,
+            r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":[{}]}"#,
+            r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":"{}"}"#,
+            r#"{"type":"presence_set","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":{"a":}}"#,
+            r#"{"type":"presence_patch","channel":"T0nMGF0mGukMGIjoa3GBYQ","payload":42}"#,
             r#"{"channel":"canvas:42"}"#,
+            r#"{"channel":"T0nMGF0mGukMGIjoa3GBYQ","type":"join"}"#,
+            r#"{"type":"join","channel":"T0nMGF0mGukMGIjoa3GBYQ"} {}"#,
+            "[]",
             "hello",
         ] {
             assert!(
                 serde_json::from_str::<IncomingMessage>(text).is_err(),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn every_incoming_message_parses_back_from_its_serialization() {
+        let payload = || RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap();
+        let channel = || "T0nMGF0mGukMGIjoa3GBYQ".to_owned();
+
+        for msg in [
+            IncomingMessage::Auth {
+                token: "token".to_owned(),
+            },
+            IncomingMessage::Join { channel: channel() },
+            IncomingMessage::Leave { channel: channel() },
+            IncomingMessage::PresenceSet {
+                channel: channel(),
+                payload: payload(),
+            },
+            IncomingMessage::PresencePatch {
+                channel: channel(),
+                payload: payload(),
+            },
+        ] {
+            let text = serde_json::to_string(&msg).unwrap();
+            let parsed = serde_json::from_str::<IncomingMessage>(&text).unwrap();
+
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
         }
     }
 
@@ -341,5 +423,23 @@ mod tests {
             RenewError::SubjectChanged.to_status_code(),
             StatusCode::InvalidToken
         );
+    }
+
+    #[test]
+    fn write_presence_errors_map_to_their_codes() {
+        for (e, code) in [
+            (WritePresenceError::NotAMember, Some(ErrorCode::NotAMember)),
+            (
+                WritePresenceError::TooLarge { size: 2, max: 1 },
+                Some(ErrorCode::LimitExceeded),
+            ),
+            (WritePresenceError::Unstored(anyhow::anyhow!("redis")), None),
+            (
+                WritePresenceError::Unpublished(anyhow::anyhow!("nats")),
+                None,
+            ),
+        ] {
+            assert_eq!(e.to_error_code(), code, "{e}");
+        }
     }
 }

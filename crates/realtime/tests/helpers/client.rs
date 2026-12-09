@@ -94,13 +94,29 @@ impl TestClient {
     /// Writes `payload`, a JSON object, as the connection's presence in `channel`.
     /// The node answers only a refusal.
     pub(crate) async fn set_presence(&mut self, channel: &str, payload: Value) {
-        let Value::Object(payload) = payload else {
-            panic!("a presence is a JSON object, got {payload}");
-        };
+        assert!(
+            payload.is_object(),
+            "a presence is a JSON object, got {payload}"
+        );
 
         self.send(to_message(&IncomingMessage::PresenceSet {
             channel: channel.to_owned(),
-            payload,
+            payload: serde_json::value::to_raw_value(&payload).unwrap(),
+        }))
+        .await;
+    }
+
+    /// Merges `payload`, a JSON object, into the connection's presence in `channel`.
+    /// The node answers only a refusal.
+    pub(crate) async fn patch_presence(&mut self, channel: &str, payload: Value) {
+        assert!(
+            payload.is_object(),
+            "a patch is a JSON object, got {payload}"
+        );
+
+        self.send(to_message(&IncomingMessage::PresencePatch {
+            channel: channel.to_owned(),
+            payload: serde_json::value::to_raw_value(&payload).unwrap(),
         }))
         .await;
     }

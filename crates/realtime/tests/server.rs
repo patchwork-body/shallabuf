@@ -52,6 +52,7 @@ async fn text_other_than_a_defined_message_closes_the_connection() {
     for text in [
         r#"{"type":"echo","data":"hello"}"#,
         r#"{"type":"join"}"#,
+        r#"{"channel":"canvas:42","type":"join"}"#,
         "hello",
     ] {
         let server = TestServer::start().await;
@@ -297,7 +298,7 @@ async fn set_presence_message_sent_to_every_member_but_its_sender() {
                 user_id: "user".to_owned(),
                 conn_id: alice_id,
             },
-            payload: json!({"cursor": [1, 2]}),
+            payload: serde_json::value::to_raw_value(&json!({"cursor": [1, 2]})).unwrap(),
         })
     );
 
@@ -885,11 +886,9 @@ async fn presence_set_with_a_payload_other_than_an_object_closes_the_connection(
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
 
-    ws.send(to_message(&json!({
-        "type": "presence_set",
-        "channel": canvas,
-        "payload": [1, 2],
-    })))
+    ws.send(Message::text(format!(
+        r#"{{"type":"presence_set","channel":"{canvas}","payload":[1,2]}}"#
+    )))
     .await;
 
     match ws.next().await {
@@ -901,15 +900,16 @@ async fn presence_set_with_a_payload_other_than_an_object_closes_the_connection(
 #[tokio::test]
 async fn channel_must_be_an_id_that_join_assigns() {
     for request in [
-        json!({"type": "leave", "channel": CANVAS}),
-        json!({"type": "presence_set", "channel": CANVAS, "payload": {}}),
+        format!(r#"{{"type":"leave","channel":"{CANVAS}"}}"#),
+        format!(r#"{{"type":"presence_set","channel":"{CANVAS}","payload":{{}}}}"#),
+        format!(r#"{{"type":"presence_patch","channel":"{CANVAS}","payload":{{}}}}"#),
     ] {
         let server = TestServer::start().await;
         let mut ws = client(&server).await;
         ws.join(CANVAS).await;
 
         // the name, where the id from `joined` belongs
-        ws.send(to_message(&request)).await;
+        ws.send(Message::text(request.as_str())).await;
 
         match ws.next().await {
             Message::Close(Some(frame)) => {
@@ -938,6 +938,201 @@ async fn presence_set_over_the_size_limit_is_refused() {
             message: format!("presence is {size} bytes, over the limit of 1024"),
         })
     );
+}
+
+/// The id of the only connection with a presence in `channel`.
+async fn only_presence_owner(server: &TestServer, channel: &str) -> String {
+    server
+        .stored_presences(channel)
+        .await
+        .into_keys()
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn presence_patch_sent_as_written_to_every_member_but_its_sender() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"x": 1, "y": 2})).await;
+    bob.presences_arrived(1).await;
+
+    alice
+        .patch_presence(&canvas, json!({"x": 3, "z": null}))
+        .await;
+
+    let patched = bob.next().await;
+    let alice_id = only_presence_owner(&server, &canvas).await;
+
+    // the patch itself, not the merged value
+    assert_eq!(
+        patched,
+        to_message(&OutgoingMessage::PresencePatched {
+            channel: canvas,
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: alice_id,
+            },
+            payload: serde_json::value::to_raw_value(&json!({"x": 3, "z": null})).unwrap(),
+        })
+    );
+
+    alice.assert_nothing_more().await;
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn first_presence_patch_arrives_as_merged_value() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice
+        .patch_presence(&canvas, json!({"a": {"b": null, "c": 1}, "d": null}))
+        .await;
+
+    let arrived = bob.next().await;
+    let alice_id = only_presence_owner(&server, &canvas).await;
+
+    // members hold no value to merge it into: they get the whole presence, without its nulls
+    assert_eq!(
+        arrived,
+        to_message(&OutgoingMessage::PresenceArrived {
+            channel: canvas,
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: alice_id,
+            },
+            payload: serde_json::value::to_raw_value(&json!({"a": {"c": 1}})).unwrap(),
+        })
+    );
+
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn patched_presence_stored_in_redis_with_next_version() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    ws.set_presence(&canvas, json!({"a": 1, "b": 2})).await;
+    ws.patch_presence(&canvas, json!({"a": null, "c": 3})).await;
+    // answered only after the writes before it: a connection handles one message at a time
+    ws.leave(&format!("{:022}", 0)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+
+    assert_eq!(
+        stored,
+        [json!({"version": 2, "user_id": "user", "payload": {"b": 2, "c": 3}})]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_after_patches_holds_merged_value() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    alice.set_presence(&canvas, json!({"a": 1, "b": 2})).await;
+    alice.patch_presence(&canvas, json!({"a": null})).await;
+    alice.patch_presence(&canvas, json!({"c": {"d": 4}})).await;
+    // answered only after the writes before it: a connection handles one message at a time
+    alice.leave(&format!("{:022}", 0)).await;
+    let mut carol = client(&server).await;
+
+    carol.join(CANVAS).await;
+    let snapshot = carol.presences_arrived(1).await;
+
+    assert_eq!(snapshot[0]["payload"], json!({"b": 2, "c": {"d": 4}}));
+    carol.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn presence_patch_in_channel_not_joined_is_refused() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    ws.patch_presence(CANVAS_ID, json!({"cursor": [1, 2]}))
+        .await;
+
+    assert_eq!(
+        ws.next().await,
+        to_message(&OutgoingMessage::Error {
+            channel: CANVAS_ID.to_owned(),
+            code: ErrorCode::NotAMember,
+            message: "not a member of this channel".to_owned()
+        })
+    );
+}
+
+#[tokio::test]
+async fn presence_patch_with_payload_other_than_object_closes_connection() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    ws.send(Message::text(format!(
+        r#"{{"type":"presence_patch","channel":"{canvas}","payload":[1,2]}}"#
+    )))
+    .await;
+
+    match ws.next().await {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Unsupported),
+        other => panic!("expected a close frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn small_patch_growing_presence_over_size_limit_is_refused() {
+    let server = TestServer::start_with(&[("CHANNEL_MAX_STATE_KIB", "1")]).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    let padding = "x".repeat(1000);
+    alice
+        .set_presence(&canvas, json!({"padding": padding}))
+        .await;
+    bob.presences_arrived(1).await;
+
+    let more = "x".repeat(20);
+    let size = json!({"padding": padding, "more": more}).to_string().len();
+    alice.patch_presence(&canvas, json!({"more": more})).await;
+
+    assert_eq!(
+        alice.next().await,
+        to_message(&OutgoingMessage::Error {
+            channel: canvas.clone(),
+            code: ErrorCode::LimitExceeded,
+            message: format!("presence is {size} bytes, over the limit of 1024"),
+        })
+    );
+
+    // the presence keeps its previous value, here and for every member
+    alice.leave(&format!("{:022}", 0)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+
+    assert_eq!(
+        stored,
+        [json!({"version": 1, "user_id": "user", "payload": {"padding": padding}})]
+    );
+    bob.assert_nothing_more().await;
 }
 
 #[tokio::test]
@@ -1236,11 +1431,9 @@ async fn message_at_the_limits_is_answered() {
 
     // a `presence_set` to a channel not joined, padded to exactly the 2 KiB message limit
     let presence_set = |padding: String| {
-        to_message(&json!({
-            "type": "presence_set",
-            "channel": CANVAS_ID,
-            "payload": {"padding": padding},
-        }))
+        Message::text(format!(
+            r#"{{"type":"presence_set","channel":"{CANVAS_ID}","payload":{{"padding":"{padding}"}}}}"#
+        ))
     };
     let padding = "x".repeat(2048 - presence_set(String::new()).len());
     let Message::Text(text) = presence_set(padding) else {

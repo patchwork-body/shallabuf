@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::server::{channels::ChannelAddress, connection::ConnId};
 
@@ -14,7 +14,8 @@ pub use redis::RedisStorage;
 pub struct PresenceRecord {
     pub version: u64,
     pub user_id: String,
-    pub payload: Value,
+    /// The JSON object, serialized.
+    pub payload: Box<RawValue>,
 }
 
 #[derive(Debug)]

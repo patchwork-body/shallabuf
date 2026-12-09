@@ -2,13 +2,12 @@ use anyhow::anyhow;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
 
 use super::{Ctx, authenticated};
 use crate::server::{
-    channels::registry::SetPresenceError,
     exit::Exit,
-    protocol::{ErrorCode, OutgoingMessage, PresenceOwner, StatusCode},
+    protocol::{ErrorCode, OutgoingMessage, PresenceOwner, StatusCode, ToErrorCode},
 };
 
 /// Length of a channel id: 128 bits in base64url without padding.
@@ -108,13 +107,13 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
 pub(super) async fn set_presence(
     channel: String,
-    payload: Map<String, Value>,
+    payload: Box<RawValue>,
     ctx: &Ctx<'_>,
 ) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
     assert_channel_id(&channel)?;
 
-    let Err(e) = ctx
+    if let Err(e) = ctx
         .registry
         .set_presence(
             session.app_id(),
@@ -124,26 +123,56 @@ pub(super) async fn set_presence(
             payload,
         )
         .await
-    else {
-        return Ok(());
-    };
-
-    let code = match &e {
-        SetPresenceError::NotAMember => ErrorCode::NotAMember,
-        SetPresenceError::TooLarge { .. } => ErrorCode::LimitExceeded,
+    {
         // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        SetPresenceError::Unstored(_) | SetPresenceError::Unpublished(_) => {
+        let Some(code) = e.to_error_code() else {
             return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
-        }
-    };
+        };
 
-    ctx.outbox
-        .send(&OutgoingMessage::Error {
-            channel,
-            code,
-            message: e.to_string(),
-        })
-        .await?;
+        ctx.outbox
+            .send(&OutgoingMessage::Error {
+                channel,
+                code,
+                message: e.to_string(),
+            })
+            .await?;
+    }
+
+    Ok(())
+}
+
+pub(super) async fn patch_presence(
+    channel: String,
+    patch: Box<RawValue>,
+    ctx: &Ctx<'_>,
+) -> Result<(), Exit> {
+    let (session, conn_id) = authenticated(ctx.auth_state)?;
+    assert_channel_id(&channel)?;
+
+    if let Err(e) = ctx
+        .registry
+        .patch_presence(
+            session.app_id(),
+            session.user_id(),
+            &channel,
+            conn_id,
+            patch,
+        )
+        .await
+    {
+        // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+        let Some(code) = e.to_error_code() else {
+            return Err(Exit::Drop(anyhow!(e).context("patching a presence")));
+        };
+
+        ctx.outbox
+            .send(&OutgoingMessage::Error {
+                channel,
+                code,
+                message: e.to_string(),
+            })
+            .await?;
+    }
 
     Ok(())
 }
