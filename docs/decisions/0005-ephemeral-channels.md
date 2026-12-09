@@ -92,15 +92,14 @@ The forces:
 
 6. **Messages from the server:**
 
-   | Message             | Fields                       | Meaning                                                   |
-   |---------------------|------------------------------|-----------------------------------------------------------|
-   | `presence_arrived`  | `channel`, `from`, `payload` | a presence appeared; its full value                       |
-   | `presence_replaced` | `channel`, `from`, `payload` | a presence's whole value changed; its full value          |
-   | `presence_patched`  | `channel`, `from`, `payload` | a presence changed; merge the change (RFC 7396)           |
-   | `presence_departed` | `channel`, `from`            | a presence's owner left the channel; the presence is gone |
-   | `joined`            | `channel`, `as`              | your `join` is done; the channel's presences follow       |
-   | `left`              | `channel`                    | your `leave` is done                                      |
-   | `error`             | `channel`, `code`, `message` | a request on that channel was refused                     |
+   | Message             | Fields                       | Meaning                                                        |
+   |---------------------|------------------------------|----------------------------------------------------------------|
+   | `presence_arrived`  | `channel`, `from`, `payload` | a presence appeared or its whole value changed; its full value |
+   | `presence_patched`  | `channel`, `from`, `payload` | a presence changed; merge the change (RFC 7396)                |
+   | `presence_departed` | `channel`, `from`            | a presence's owner left the channel; the presence is gone      |
+   | `joined`            | `channel`, `as`              | your `join` is done; the channel's presences follow            |
+   | `left`              | `channel`                    | your `leave` is done                                           |
+   | `error`             | `channel`, `code`, `message` | a request on that channel was refused                          |
 
    - In `joined`, `channel` is the name from the `join` and `as` is the channel's id.
      In every other message `channel` is the id,
@@ -109,11 +108,13 @@ The forces:
      so a client accepts messages larger than the node's incoming message limit
      ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
    - `from` is `{ userId, connId }`.
+   - A `presence_arrived` replaces whatever the client holds for `from`,
+     so the same one received twice changes nothing.
    - On `join`, the server sends `joined`,
      then one `presence_arrived` for every presence already in the channel.
      Nothing about a channel comes before its `joined`.
    - After that, the server sends
-     `presence_arrived`, `presence_replaced`, `presence_patched` or `presence_departed`
+     `presence_arrived`, `presence_patched` or `presence_departed`
      whenever another connection's presence in the channel appears, changes or goes away.
      A presence that was there before the `join` arrives the same way as one that appears later.
    - Several messages can share one WebSocket message, as a JSON array, in the order they're read.
@@ -130,7 +131,7 @@ The forces:
 
 8. **Delivery is best-effort, but members converge.**
    A member may miss a `presence_patched`,
-   but it's then sent the presence's full value as a `presence_replaced`,
+   but it's then sent the presence's full value as a `presence_arrived`,
    so every member ends up with the presence's current value.
 
 9. **Order is kept within a presence, not across presences.**
@@ -206,6 +207,11 @@ The forces:
 - **`presence_patch` only.**
   Rejected: an app that changes its presence's shape, e.g. after a deploy,
   would have to send `null` for every field of the old shape, including ones it doesn't know about.
+
+- **Separate messages for a presence that appears and one whose whole value changes.**
+  Rejected: a client handles both by replacing what it holds for `from`,
+  and it already knows whether it held the presence.
+  Telling them apart would make every node track which presences each of its clients has seen.
 
 - **Clients send the full presence and the server computes the difference.**
   Rejected: the server would pay for a diff on every update,

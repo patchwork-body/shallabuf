@@ -8,7 +8,7 @@ use realtime::{
     config::Config,
     nats,
     server::{
-        RedisStorage, Registry, WsServer,
+        Bus, RedisStorage, Registry, WsServer,
         protocol::{IncomingMessage, OutgoingMessage},
     },
 };
@@ -84,7 +84,8 @@ impl TestServer {
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
         let storage = Arc::new(RedisStorage::connect(&config.redis).await.unwrap());
-        let registry = Registry::new(nats, storage, config, shutdown.clone());
+        let bus = Bus::new(nats, &config.nats);
+        let registry = Registry::new(bus, storage, config, shutdown.clone());
 
         let handle = tokio::spawn({
             let shutdown = shutdown.clone();

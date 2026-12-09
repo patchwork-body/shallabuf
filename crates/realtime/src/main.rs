@@ -7,7 +7,7 @@ use realtime::{
     auth::jwks,
     config::Config,
     nats,
-    server::{RedisStorage, Registry, WsServer},
+    server::{Bus, RedisStorage, Registry, WsServer},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -48,10 +48,11 @@ async fn run() -> anyhow::Result<()> {
     let (nats, nats_events) = nats::connect(&config.nats).await?;
     let nats_watcher = nats::ConnectionWatcher::new(nats_events);
     let storage = Arc::new(RedisStorage::connect(&config.redis).await?);
+    let bus = Bus::new(nats, &config.nats);
     let keyring = refresh_loop.keyring();
 
     let shutdown_token = CancellationToken::new();
-    let registry = Registry::new(nats, storage, config, shutdown_token.clone());
+    let registry = Registry::new(bus, storage, config, shutdown_token.clone());
     let shutdown = shutdown_listener(shutdown_token.clone())?;
     let server = WsServer::bind(&config.server).await?;
 

@@ -38,6 +38,13 @@ pub struct NatsConfig {
     )]
     subscribe_timeout: NonZeroDuration, // NATS_SUBSCRIBE_TIMEOUT_SECS
 
+    /// How long publishing to a channel's subject may wait for room in the NATS client's outgoing queue.
+    #[serde(
+        rename = "publish_timeout_secs",
+        deserialize_with = "cfg::deserialize_secs"
+    )]
+    publish_timeout: NonZeroDuration, // NATS_PUBLISH_TIMEOUT_SECS
+
     /// How long a running node may stay disconnected from NATS before it exits.
     #[serde(
         rename = "grace_period_secs",
@@ -57,6 +64,10 @@ impl NatsConfig {
 
     pub const fn subscribe_timeout(&self) -> Duration {
         self.subscribe_timeout.get()
+    }
+
+    pub const fn publish_timeout(&self) -> Duration {
+        self.publish_timeout.get()
     }
 
     pub const fn grace_period(&self) -> Duration {
@@ -106,6 +117,7 @@ mod tests {
             ("NATS_URL", "nats://nats.internal:4222"),
             ("NATS_CONNECT_TIMEOUT_SECS", "2.5"),
             ("NATS_SUBSCRIBE_TIMEOUT_SECS", "0.5"),
+            ("NATS_PUBLISH_TIMEOUT_SECS", "0.25"),
             ("NATS_GRACE_PERIOD_SECS", "7"),
         ])
         .unwrap();
@@ -113,6 +125,7 @@ mod tests {
         assert_eq!(config.url(), "nats://nats.internal:4222");
         assert_eq!(config.connect_timeout(), Duration::from_millis(2500));
         assert_eq!(config.subscribe_timeout(), Duration::from_millis(500));
+        assert_eq!(config.publish_timeout(), Duration::from_millis(250));
         assert_eq!(config.grace_period(), Duration::from_secs(7));
     }
 
@@ -150,6 +163,7 @@ mod tests {
             for var in [
                 "NATS_CONNECT_TIMEOUT_SECS",
                 "NATS_SUBSCRIBE_TIMEOUT_SECS",
+                "NATS_PUBLISH_TIMEOUT_SECS",
                 "NATS_GRACE_PERIOD_SECS",
             ] {
                 assert!(
@@ -166,6 +180,7 @@ mod tests {
             "NATS_URL",
             "NATS_CONNECT_TIMEOUT_SECS",
             "NATS_SUBSCRIBE_TIMEOUT_SECS",
+            "NATS_PUBLISH_TIMEOUT_SECS",
             "NATS_GRACE_PERIOD_SECS",
         ] {
             let result = testkit::with_test_env!(&[], || {

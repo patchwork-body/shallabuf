@@ -62,9 +62,18 @@ impl Subscribers {
         self.0.lock().await
     }
 
-    /// Delivers one of the channel's updates to every connection in it, as its [`Delivery`] says.
-    pub(super) async fn deliver(&self, text: &Utf8Bytes, subject: &ChannelAddress) {
-        for subscriber in self.lock().await.values_mut() {
+    /// Delivers one of the channel's msgs to every subscriber but its `sender`.
+    pub(super) async fn deliver(
+        &self,
+        text: &Utf8Bytes,
+        sender: Option<&ConnId>,
+        subject: &ChannelAddress,
+    ) {
+        for (conn_id, subscriber) in self.lock().await.iter_mut() {
+            if sender == Some(conn_id) {
+                continue;
+            }
+
             match &mut subscriber.delivery {
                 Delivery::Holding(held) if held.len() < subscriber.outbox.max_capacity() => {
                     held.push(text.clone());
@@ -187,14 +196,14 @@ mod tests {
         let (conn_id, subscribers) = holding(outbox, &[]);
 
         for text in ["1", "2"] {
-            subscribers.deliver(&text.into(), &canvas()).await;
+            subscribers.deliver(&text.into(), None, &canvas()).await;
         }
         assert!(matches!(
             &subscribers.lock().await[&conn_id].delivery,
             Delivery::Holding(held) if held.len() == 2
         ));
 
-        subscribers.deliver(&"3".into(), &canvas()).await;
+        subscribers.deliver(&"3".into(), None, &canvas()).await;
         assert!(matches!(
             subscribers.lock().await[&conn_id].delivery,
             Delivery::Overflowed
@@ -207,11 +216,39 @@ mod tests {
         let (conn_id, subscribers) = holding(outbox, &[]);
         subscribers.lock().await.get_mut(&conn_id).unwrap().delivery = Delivery::Live;
 
-        subscribers.deliver(&"1".into(), &canvas()).await;
-        subscribers.deliver(&"2".into(), &canvas()).await;
+        subscribers.deliver(&"1".into(), None, &canvas()).await;
+        subscribers.deliver(&"2".into(), None, &canvas()).await;
 
         assert_eq!(inbox.recv().await.unwrap().as_str(), "1");
         assert!(inbox.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sender_never_recieve_its_own_message() {
+        let (sender_outbox, mut sender_inbox) = outbox::channel(1, MAX_MESSAGE_BYTES, WAIT);
+        let (other_outbox, mut other_inbox) = outbox::channel(1, MAX_MESSAGE_BYTES, WAIT);
+        let (sender, subscribers) = holding(sender_outbox, &[]);
+        let other = ConnId::new();
+
+        {
+            let mut members = subscribers.lock().await;
+            members.get_mut(&sender).unwrap().delivery = Delivery::Live;
+            members.insert(
+                other,
+                Subscriber {
+                    outbox: other_outbox,
+                    presence: None,
+                    delivery: Delivery::Live,
+                },
+            );
+        }
+
+        subscribers
+            .deliver(&"1".into(), Some(&sender), &canvas())
+            .await;
+
+        assert_eq!(other_inbox.recv().await.unwrap().as_str(), "1");
+        assert!(sender_inbox.try_recv().is_err());
     }
 
     #[tokio::test]
