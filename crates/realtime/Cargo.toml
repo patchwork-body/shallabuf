@@ -22,7 +22,8 @@ futures-util.workspace = true
 async-nats.workspace = true
 redis.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde-tag-first.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tracing.workspace = true
 bootstrap.workspace = true
 backoff.workspace = true

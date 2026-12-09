@@ -1,6 +1,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, anyhow};
+use serde_json::{Map, Value, value::RawValue};
 use tokio::{
     sync::{Mutex, MutexGuard},
     time::timeout,
@@ -15,17 +16,69 @@ use crate::server::{
 };
 
 /// A connection's own state in a channel.
-#[derive(Debug)]
+/// The default, at version 0, holds `null`: no value yet.
+#[derive(Clone, Debug, Default)]
 pub(super) struct Presence {
-    /// Starts at 1.
     pub(super) version: u64,
+    pub(super) payload: Box<RawValue>,
+}
 
-    /// The JSON object, serialized.
-    #[expect(
-        dead_code,
-        reason = "held for broadcasting and snapshots, which read it"
-    )]
-    pub(super) payload: String,
+impl Presence {
+    /// Replaces the value with `value`, a JSON object, and increments the version.
+    pub(super) fn set(&mut self, value: Box<RawValue>) {
+        self.version += 1;
+        self.payload = value;
+    }
+
+    /// The presence with `patch` merged into its value
+    /// ([RFC 7396](https://www.rfc-editor.org/info/rfc7396/)), one version later.
+    /// As in the RFC, a value other than an object, such as the default's `null`,
+    /// takes the patch as an empty object would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - the value doesn't parse, or the merged value doesn't serialize.
+    pub(super) fn patch(&self, patch: &Map<String, Value>) -> anyhow::Result<Self> {
+        let mut value =
+            match serde_json::from_str(self.payload.get()).context("parsing the presence")? {
+                Value::Object(value) => value,
+                _ => Map::new(),
+            };
+
+        Self::merge(&mut value, patch);
+
+        Ok(Self {
+            version: self.version + 1,
+            payload: serde_json::value::to_raw_value(&value).context("serializing the presence")?,
+        })
+    }
+
+    fn merge(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
+        for (key, value) in patch {
+            match value {
+                Value::Null => {
+                    target.remove(key);
+                }
+                Value::Object(patch) => {
+                    let entry = target
+                        .entry(key.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+
+                    if !entry.is_object() {
+                        *entry = Value::Object(Map::new());
+                    }
+
+                    if let Value::Object(target) = entry {
+                        Self::merge(target, patch);
+                    }
+                }
+                value => {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -161,9 +214,10 @@ impl Subscribers {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use serde_json::{Value, json, value::RawValue};
     use tokio::time::error::Elapsed;
 
-    use super::{Delivery, Subscriber, Subscribers};
+    use super::{Delivery, Presence, Subscriber, Subscribers};
     use crate::server::{
         channels::ChannelAddress,
         connection::ConnId,
@@ -330,5 +384,126 @@ mod tests {
         .unwrap_err();
 
         assert!(err.downcast_ref::<Elapsed>().is_some(), "{err:#}");
+    }
+
+    /// The examples of RFC 7396, Appendix A, whose target and patch are both objects.
+    #[test]
+    fn patch_merges_as_in_rfc_examples() {
+        let examples = [
+            (json!({"a": "b"}), json!({"a": "c"}), json!({"a": "c"})),
+            (
+                json!({"a": "b"}),
+                json!({"b": "c"}),
+                json!({"a": "b", "b": "c"}),
+            ),
+            (json!({"a": "b"}), json!({"a": null}), json!({})),
+            (
+                json!({"a": "b", "b": "c"}),
+                json!({"a": null}),
+                json!({"b": "c"}),
+            ),
+            (json!({"a": ["b"]}), json!({"a": "c"}), json!({"a": "c"})),
+            (json!({"a": "c"}), json!({"a": ["b"]}), json!({"a": ["b"]})),
+            (
+                json!({"a": {"b": "c"}}),
+                json!({"a": {"b": "d", "c": null}}),
+                json!({"a": {"b": "d"}}),
+            ),
+            (
+                json!({"a": [{"b": "c"}]}),
+                json!({"a": [1]}),
+                json!({"a": [1]}),
+            ),
+            (
+                json!({"e": null}),
+                json!({"a": 1}),
+                json!({"e": null, "a": 1}),
+            ),
+            (
+                json!({}),
+                json!({"a": {"bb": {"ccc": null}}}),
+                json!({"a": {"bb": {}}}),
+            ),
+            // an object replaces a value that isn't one, without its own nulls
+            (
+                json!({"a": 1}),
+                json!({"a": {"b": 2, "c": null}}),
+                json!({"a": {"b": 2}}),
+            ),
+        ];
+
+        for (target, patch, expected) in examples {
+            let Value::Object(patch) = patch else {
+                unreachable!("every patch is an object");
+            };
+
+            let presence = Presence {
+                version: 1,
+                payload: serde_json::value::to_raw_value(&target).unwrap(),
+            };
+
+            assert_eq!(
+                value_of(&presence.patch(&patch).unwrap()),
+                expected,
+                "patch {patch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_merges_into_value_set_by_client() {
+        let Value::Object(patch) = json!({"a": null, "c": 3}) else {
+            unreachable!("the patch is an object");
+        };
+
+        let mut set = Presence::default();
+        set.set(raw(r#"{"a":1,"b":2}"#));
+
+        assert_eq!(
+            value_of(&set.patch(&patch).unwrap()),
+            json!({"b": 2, "c": 3})
+        );
+    }
+
+    #[test]
+    fn set_value_is_stored_as_client_sent_it() {
+        let mut set = Presence::default();
+        set.set(raw(r#"{"b": 2, "a": 1}"#));
+
+        assert_eq!(set.payload.get(), r#"{"b": 2, "a": 1}"#);
+    }
+
+    #[test]
+    fn patch_and_set_increment_version() {
+        let Value::Object(value) = json!({"a": 1}) else {
+            unreachable!("the value is an object");
+        };
+
+        let mut presence = Presence::default().patch(&value).unwrap();
+        let first = presence.version;
+        presence.set(raw(r#"{"a":1}"#));
+
+        assert_eq!((first, presence.version), (1, 2));
+    }
+
+    #[test]
+    fn first_patch_merges_into_empty_object() {
+        let Value::Object(patch) = json!({"a": {"b": null, "c": 1}, "d": null}) else {
+            unreachable!("the patch is an object");
+        };
+
+        assert_eq!(
+            value_of(&Presence::default().patch(&patch).unwrap()),
+            json!({"a": {"c": 1}})
+        );
+    }
+
+    fn raw(text: &str) -> Box<RawValue> {
+        RawValue::from_string(text.to_owned()).unwrap()
+    }
+
+    /// The presence's value, parsed.
+    fn value_of(presence: &Presence) -> Value {
+        serde_json::from_str(presence.payload.get()).unwrap()
     }
 }

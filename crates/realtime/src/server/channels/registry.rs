@@ -3,8 +3,9 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context;
 use futures_util::{StreamExt, future::join_all};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
@@ -28,7 +29,7 @@ use crate::{
 
 /// Why a presence write failed.
 #[derive(Debug, Error)]
-pub(in crate::server) enum SetPresenceError {
+pub(in crate::server) enum WritePresenceError {
     #[error("not a member of this channel")]
     NotAMember,
 
@@ -157,6 +158,16 @@ impl Registry {
             channels: Arc::new(Mutex::new(Channels::new())),
             task_tracker: TaskTracker::new(),
         }
+    }
+
+    /// The local subscribers of the channel at `address`.
+    async fn get_subscribers(&self, address: &ChannelAddress) -> Option<Arc<Subscribers>> {
+        self.channels
+            .lock()
+            .await
+            .by_subject
+            .get(address)
+            .map(|channel| Arc::clone(&channel.subscribers))
     }
 
     /// Whether the connection is in the channel.
@@ -298,14 +309,7 @@ impl Registry {
     ) -> anyhow::Result<()> {
         let address = ChannelAddress::new(app_id, channel_id);
 
-        let Some(subscribers) = self
-            .channels
-            .lock()
-            .await
-            .by_subject
-            .get(&address)
-            .map(|channel| Arc::clone(&channel.subscribers))
-        else {
+        let Some(subscribers) = self.get_subscribers(&address).await else {
             return Ok(());
         };
 
@@ -350,48 +354,37 @@ impl Registry {
         user_id: &str,
         channel_id: &str,
         conn_id: &ConnId,
-        payload: Map<String, Value>,
-    ) -> Result<(), SetPresenceError> {
-        let payload = Value::Object(payload);
-        // the limit applies to what's stored and sent
-        let serialized = payload.to_string();
-        let size = serialized.len();
-        let max = self.config.channel.max_state_bytes();
+        payload: Box<RawValue>,
+    ) -> Result<(), WritePresenceError> {
+        let max_payload_size = self.config.channel.max_state_bytes();
+        let payload_size = payload.get().len();
 
-        if size > max {
-            return Err(SetPresenceError::TooLarge { size, max });
+        if payload_size > max_payload_size {
+            return Err(WritePresenceError::TooLarge {
+                size: payload_size,
+                max: max_payload_size,
+            });
         }
 
         let address = ChannelAddress::new(app_id, channel_id);
 
         let subscribers = self
-            .channels
-            .lock()
+            .get_subscribers(&address)
             .await
-            .by_subject
-            .get(&address)
-            .map(|channel| Arc::clone(&channel.subscribers))
-            .ok_or(SetPresenceError::NotAMember)?;
+            .ok_or(WritePresenceError::NotAMember)?;
 
-        let version = subscribers
-            .lock()
-            .await
+        let mut subscribers = subscribers.lock().await;
+
+        let subscriber = subscribers
             .get_mut(conn_id)
-            .map(|subscriber| {
-                // only this connection writes its presence, one message at a time
-                let version = subscriber
-                    .presence
-                    .as_ref()
-                    .map_or(1, |presence| presence.version + 1);
+            .ok_or(WritePresenceError::NotAMember)?;
 
-                subscriber.presence = Some(Presence {
-                    version,
-                    payload: serialized,
-                });
+        // only this connection writes its presence, one message at a time
+        let presence = subscriber.presence.get_or_insert_default();
+        presence.set(payload.clone());
+        let version = presence.version;
 
-                version
-            })
-            .ok_or(SetPresenceError::NotAMember)?;
+        drop(subscribers);
 
         let record = PresenceRecord {
             version,
@@ -399,30 +392,126 @@ impl Registry {
             payload,
         };
 
-        // without the channel's lock, which its fan-out needs for every message
         self.storage
             .put(&address, conn_id, &record)
             .await
-            .map_err(SetPresenceError::Unstored)?;
+            .map_err(WritePresenceError::Unstored)?;
+
+        let msg = OutgoingMessage::PresenceArrived {
+            channel: channel_id.to_owned(),
+            from: PresenceOwner {
+                user_id: record.user_id,
+                conn_id: conn_id.to_string(),
+            },
+            payload: record.payload,
+        };
 
         // publish after the storage write: a node reading storage never gets a version older than one already broadcast
         self.bus
-            .publish(
-                &address,
-                conn_id,
-                &OutgoingMessage::PresenceArrived {
-                    channel: channel_id.to_owned(),
-                    from: PresenceOwner {
-                        user_id: record.user_id,
-                        conn_id: conn_id.to_string(),
-                    },
-                    payload: record.payload,
-                },
-            )
+            .publish(&address, conn_id, &msg)
             .await
-            .map_err(SetPresenceError::Unpublished)?;
+            .map_err(WritePresenceError::Unpublished)
+    }
 
-        Ok(())
+    /// Merges `patch` into the connection's presence in the channel (RFC 7396).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - the connection isn't a member of the channel;
+    /// - the merged presence is over its size limit;
+    /// - storage doesn't store it within the command timeout;
+    /// - the bus doesn't take it within the publish timeout;
+    pub(in crate::server) async fn patch_presence(
+        &self,
+        app_id: &str,
+        user_id: &str,
+        channel_id: &str,
+        conn_id: &ConnId,
+        patch: Box<RawValue>,
+    ) -> Result<(), WritePresenceError> {
+        let address = ChannelAddress::new(app_id, channel_id);
+
+        let subscribers = self
+            .get_subscribers(&address)
+            .await
+            .ok_or(WritePresenceError::NotAMember)?;
+
+        let parsed_patch = serde_json::from_str::<Map<String, Value>>(patch.get())
+            .context("parsing the patch")
+            .map_err(WritePresenceError::Unstored)?;
+
+        let mut subscribers = subscribers.lock().await;
+
+        let subscriber = subscribers
+            .get_mut(conn_id)
+            .ok_or(WritePresenceError::NotAMember)?;
+
+        // only this connection writes its presence, one message at a time
+        let empty_presence = Presence::default();
+
+        let next_presence = subscriber
+            .presence
+            .as_ref()
+            .unwrap_or(&empty_presence)
+            .patch(&parsed_patch)
+            .map_err(WritePresenceError::Unstored)?;
+
+        let payload = next_presence.payload.clone();
+
+        let max_payload_size = self.config.channel.max_state_bytes();
+        let payload_size = payload.get().len();
+
+        if payload_size > max_payload_size {
+            return Err(WritePresenceError::TooLarge {
+                size: payload_size,
+                max: max_payload_size,
+            });
+        }
+
+        let version = next_presence.version;
+        // a first write has no value to patch: members get it in full
+        let patch_as_first_presence = subscriber.presence.is_none();
+        subscriber.presence = Some(next_presence);
+
+        drop(subscribers);
+
+        let record = PresenceRecord {
+            version,
+            user_id: user_id.to_owned(),
+            payload,
+        };
+
+        self.storage
+            .put(&address, conn_id, &record)
+            .await
+            .map_err(WritePresenceError::Unstored)?;
+
+        let channel = channel_id.to_owned();
+        let from = PresenceOwner {
+            user_id: record.user_id,
+            conn_id: conn_id.to_string(),
+        };
+
+        let msg = if patch_as_first_presence {
+            OutgoingMessage::PresenceArrived {
+                channel,
+                from,
+                payload: record.payload,
+            }
+        } else {
+            OutgoingMessage::PresencePatched {
+                channel,
+                from,
+                payload: patch,
+            }
+        };
+
+        // publish after the storage write: a node reading storage never gets a version older than one already broadcast
+        self.bus
+            .publish(&address, conn_id, &msg)
+            .await
+            .map_err(WritePresenceError::Unpublished)
     }
 
     /// Removes the connection from the channel, and deletes its presence.

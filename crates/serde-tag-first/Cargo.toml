@@ -1,0 +1,25 @@
+[package]
+name = "serde-tag-first"
+description = "Derives a one-pass Deserialize for an internally tagged enum whose tag is the object's first key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }

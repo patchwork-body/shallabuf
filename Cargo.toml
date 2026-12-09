@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/backoff", "crates/bootstrap", "crates/cfg", "crates/jose", "crates/realtime", "crates/testkit", "crates/tokens"]
+members = ["crates/backoff", "crates/bootstrap", "crates/cfg", "crates/jose", "crates/realtime", "crates/serde-tag-first", "crates/testkit", "crates/tokens"]
 resolver = "2"
 
 [workspace.package]
@@ -19,6 +19,7 @@ jose = { path = "crates/jose" }
 tokens = { path = "crates/tokens" }
 db = { path = "crates/db" }
 testkit = { path = "crates/testkit" }
+serde-tag-first = { path = "crates/serde-tag-first" }
 
 # Async runtime
 tokio = { version = "1.47.1", features = [
@@ -59,6 +60,11 @@ redis = { version = "0.32.5", features = ["tokio-comp", "connection-manager"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Macros
+proc-macro2 = "1"
+quote = "1"
+syn = "3"
 
 # Crypto / auth
 argon2 = { version = "0.5", features = ["std"] }
