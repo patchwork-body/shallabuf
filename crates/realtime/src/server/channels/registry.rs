@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -342,8 +342,8 @@ impl Registry {
     /// Returns an error if:
     /// - the connection isn't a member of the channel;
     /// - the presence is over its size limit;
-    /// - Storage doesn't store it within the command timeout;
-    /// - But doesn't take it within the publish timeout;
+    /// - storage doesn't store it within the command timeout;
+    /// - the bus doesn't take it within the publish timeout;
     pub(in crate::server) async fn set_presence(
         &self,
         app_id: &str,
@@ -373,16 +373,25 @@ impl Registry {
             .map(|channel| Arc::clone(&channel.subscribers))
             .ok_or(SetPresenceError::NotAMember)?;
 
-        // only this connection writes its presence, one message at a time,
-        // so the version can't change before the write below commits it
         let version = subscribers
             .lock()
             .await
-            .get(conn_id)
-            .ok_or(SetPresenceError::NotAMember)?
-            .presence
-            .as_ref()
-            .map_or(1, |presence| presence.version + 1);
+            .get_mut(conn_id)
+            .map(|subscriber| {
+                // only this connection writes its presence, one message at a time
+                let version = subscriber
+                    .presence
+                    .as_ref()
+                    .map_or(1, |presence| presence.version + 1);
+
+                subscriber.presence = Some(Presence {
+                    version,
+                    payload: serialized,
+                });
+
+                version
+            })
+            .ok_or(SetPresenceError::NotAMember)?;
 
         let record = PresenceRecord {
             version,
@@ -396,7 +405,7 @@ impl Registry {
             .await
             .map_err(SetPresenceError::Unstored)?;
 
-        // publish after the stroge write: a node reading storage never gets a version older than one already broadcasted
+        // publish after the storage write: a node reading storage never gets a version older than one already broadcast
         self.bus
             .publish(
                 &address,
@@ -413,20 +422,17 @@ impl Registry {
             .await
             .map_err(SetPresenceError::Unpublished)?;
 
-        // the subscriber is removed only by this connection's own `leave` or close,
-        // which can't run while this write does
-        if let Some(subscriber) = subscribers.lock().await.get_mut(conn_id) {
-            subscriber.presence = Some(Presence {
-                version,
-                payload: serialized,
-            });
-        }
-
         Ok(())
     }
 
     /// Removes the connection from the channel, and deletes its presence.
-    pub(in crate::server) async fn leave(&self, app_id: &str, channel_id: &str, conn_id: &ConnId) {
+    pub(in crate::server) async fn leave(
+        &self,
+        app_id: &str,
+        user_id: &str,
+        channel_id: &str,
+        conn_id: &ConnId,
+    ) {
         let had_presence = self
             .channels
             .lock()
@@ -435,13 +441,13 @@ impl Registry {
             .await;
 
         if had_presence {
-            self.delete_presences(&[ChannelAddress::new(app_id, channel_id)], conn_id)
+            self.depart(app_id, user_id, &[channel_id.to_owned()], conn_id)
                 .await;
         }
     }
 
     /// Removes the connection from every channel it's in, and deletes its presences.
-    pub(in crate::server) async fn leave_all(&self, app_id: &str, conn_id: &ConnId) {
+    pub(in crate::server) async fn leave_all(&self, app_id: &str, user_id: &str, conn_id: &ConnId) {
         let mut channels = self.channels.lock().await;
 
         let Some(channel_ids) = channels.by_conn.remove(conn_id) else {
@@ -452,13 +458,48 @@ impl Registry {
 
         for channel_id in channel_ids {
             if channels.leave(app_id, &channel_id, conn_id).await {
-                with_presence.push(ChannelAddress::new(app_id, &channel_id));
+                with_presence.push(channel_id);
             }
         }
 
         drop(channels);
 
-        self.delete_presences(&with_presence, conn_id).await;
+        self.depart(app_id, user_id, &with_presence, conn_id).await;
+    }
+
+    /// Deletes the connection's presence from each of `channel_ids`,
+    /// then broadcasts its departure to their other members.
+    /// A failure is logged: the connection is out of the channels either way.
+    async fn depart(&self, app_id: &str, user_id: &str, channel_ids: &[String], conn_id: &ConnId) {
+        let addresses: Vec<_> = channel_ids
+            .iter()
+            .map(|channel_id| ChannelAddress::new(app_id, channel_id))
+            .collect();
+
+        // deleted first: a node reading storage after the broadcast doesn't see the presence
+        self.delete_presences(&addresses, conn_id).await;
+
+        // broadcast that presences for the user are gone for every other subscribers in the channels.
+        // all at once: waiting for room in the outgoing queue takes one publish timeout, not one per channel
+        join_all(
+            channel_ids
+                .iter()
+                .zip(&addresses)
+                .map(|(channel_id, address)| async move {
+                    let departed = OutgoingMessage::PresenceDeparted {
+                        channel: channel_id.clone(),
+                        from: PresenceOwner {
+                            user_id: user_id.to_owned(),
+                            conn_id: conn_id.to_string(),
+                        },
+                    };
+
+                    if let Err(e) = self.bus.publish(address, conn_id, &departed).await {
+                        warn!(%conn_id, %address, "departure not broadcast: {e:#}");
+                    }
+                }),
+        )
+        .await;
     }
 
     /// Deletes the connection's presence from each channel in `channels`.
@@ -479,5 +520,9 @@ impl Registry {
         self.shutdown_token.cancel();
         self.task_tracker.close();
         self.task_tracker.wait().await;
+
+        if let Err(e) = self.bus.flush().await {
+            warn!("messages to NATS lost: {e:#}");
+        }
     }
 }

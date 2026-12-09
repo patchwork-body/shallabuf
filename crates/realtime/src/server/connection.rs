@@ -97,7 +97,9 @@ async fn connection_loop(
         session, conn_id, ..
     } = &auth_state
     {
-        registry.leave_all(session.app_id(), conn_id).await;
+        registry
+            .leave_all(session.app_id(), session.user_id(), conn_id)
+            .await;
     }
 
     outcome.unwrap_or_else(|_| {
