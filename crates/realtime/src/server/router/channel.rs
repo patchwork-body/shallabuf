@@ -131,8 +131,8 @@ pub(super) async fn set_presence(
     let code = match &e {
         SetPresenceError::NotAMember => ErrorCode::NotAMember,
         SetPresenceError::TooLarge { .. } => ErrorCode::LimitExceeded,
-        // Redis failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        SetPresenceError::Unstored(_) => {
+        // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+        SetPresenceError::Unstored(_) | SetPresenceError::Unpublished(_) => {
             return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
         }
     };

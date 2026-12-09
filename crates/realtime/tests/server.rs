@@ -3,7 +3,7 @@ mod helpers;
 
 use futures_util::{SinkExt, StreamExt};
 use helpers::{TestClient, TestServer, assert_accepted, assert_rejected, to_message};
-use realtime::server::protocol::{ErrorCode, IncomingMessage, OutgoingMessage};
+use realtime::server::protocol::{ErrorCode, IncomingMessage, OutgoingMessage, PresenceOwner};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::{
@@ -266,6 +266,43 @@ async fn presence_set_gets_no_reply() {
     ws.set_presence(&canvas, json!({"cursor": [1, 2]})).await;
 
     ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn set_presence_message_sent_to_every_member_but_its_sender() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    // every test client is the same user: bob is another connection of alice's user
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.set_presence(&canvas, json!({"cursor": [1, 2]})).await;
+
+    let arrived = bob.next().await;
+
+    // stored before it's published: the only presence in the channel is alice's
+    let alice_id = server
+        .stored_presences(&canvas)
+        .await
+        .into_keys()
+        .next()
+        .unwrap();
+
+    assert_eq!(
+        arrived,
+        to_message(&OutgoingMessage::PresenceArrived {
+            channel: canvas,
+            from: PresenceOwner {
+                user_id: "user".to_owned(),
+                conn_id: alice_id,
+            },
+            payload: json!({"cursor": [1, 2]}),
+        })
+    );
+
+    alice.assert_nothing_more().await;
+    bob.assert_nothing_more().await;
 }
 
 #[tokio::test]

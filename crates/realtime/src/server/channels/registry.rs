@@ -3,24 +3,27 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, bail};
-use async_nats::connection::State;
 use futures_util::StreamExt;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::{sync::Mutex, time::timeout};
+use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::warn;
 
 use super::{
     ChannelAddress,
+    bus::{self, Bus},
     storage::{self, PresenceRecord, PresenceStorage},
     subscribers::{Delivery, Presence, Subscriber, Subscribers},
 };
 use crate::{
     config::Config,
-    server::{connection::ConnId, outbox::Outbox},
+    server::{
+        connection::ConnId,
+        outbox::Outbox,
+        protocol::{OutgoingMessage, PresenceOwner},
+    },
 };
 
 /// Why a presence write failed.
@@ -35,6 +38,10 @@ pub(in crate::server) enum SetPresenceError {
     /// Redis didn't store the presence, so it can't be broadcast.
     #[error("storing the presence in Redis")]
     Unstored(#[source] anyhow::Error),
+
+    /// NATS didn't take the presence, so other members don't get it.
+    #[error("broadcasting the presence over NATS")]
+    Unpublished(#[source] anyhow::Error),
 }
 
 #[derive(Debug)]
@@ -127,7 +134,7 @@ impl Channels {
 /// The channels this node follows, shared by all its connections.
 #[derive(Clone, Debug)]
 pub struct Registry {
-    nats_client: async_nats::Client,
+    bus: Bus,
     storage: Arc<dyn PresenceStorage>,
     config: &'static Config,
     shutdown_token: CancellationToken,
@@ -137,13 +144,13 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(
-        nats_client: async_nats::Client,
+        bus: Bus,
         storage: Arc<dyn PresenceStorage>,
         config: &'static Config,
         shutdown_token: CancellationToken,
     ) -> Self {
         Self {
-            nats_client,
+            bus,
             storage,
             config,
             shutdown_token,
@@ -168,8 +175,8 @@ impl Registry {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - NATS refuses the subscription;
     /// - the node isn't connected to NATS;
+    /// - NATS refuses the subscription;
     /// - the subscription can't be sent to NATS;
     /// - NATS doesn't answer within the subscribe timeout;
     pub(in crate::server) async fn join(
@@ -205,29 +212,8 @@ impl Registry {
             return Ok(());
         }
 
-        if self.nats_client.connection_state() != State::Connected {
-            bail!("subscribing to {subject}: not connected to NATS");
-        }
-
-        // bounded: `channels` stays locked until NATS answers
-        let mut subscription = timeout(self.config.nats.subscribe_timeout(), async {
-            let subscription = self
-                .nats_client
-                .subscribe(subject.to_string())
-                .await
-                .with_context(|| format!("subscribing to {subject}"))?;
-
-            // waits until the subscription has been written to the socket,
-            // an update published in between, about one round trip, isn't delivered to this node
-            self.nats_client
-                .flush()
-                .await
-                .with_context(|| format!("sending the subscription to {subject}"))?;
-
-            anyhow::Ok(subscription)
-        })
-        .await
-        .with_context(|| format!("subscribing to {subject}: no answer from NATS in time"))??;
+        // bounded by the subscribe timeout: `channels` stays locked until NATS answers
+        let mut subscription = self.bus.subscribe(&subject).await?;
 
         let stop_token = self.shutdown_token.child_token();
         let subscribers = Arc::new(Subscribers::with(conn_id, subscriber));
@@ -266,6 +252,8 @@ impl Registry {
                                 return;
                             };
 
+                            let sender = bus::sender(msg.headers.as_ref());
+
                             let text = match Utf8Bytes::try_from(msg.payload) {
                                 Ok(text) => text,
                                 Err(e) => {
@@ -280,7 +268,7 @@ impl Registry {
                                 continue;
                             }
 
-                            subscribers.deliver(&text, &subject).await;
+                            subscribers.deliver(&text, sender.as_ref(), &subject).await;
                         }
                     }
                 }
@@ -354,7 +342,8 @@ impl Registry {
     /// Returns an error if:
     /// - the connection isn't a member of the channel;
     /// - the presence is over its size limit;
-    /// - Redis doesn't store it within the command timeout;
+    /// - Storage doesn't store it within the command timeout;
+    /// - But doesn't take it within the publish timeout;
     pub(in crate::server) async fn set_presence(
         &self,
         app_id: &str,
@@ -406,6 +395,23 @@ impl Registry {
             .put(&address, conn_id, &record)
             .await
             .map_err(SetPresenceError::Unstored)?;
+
+        // publish after the stroge write: a node reading storage never gets a version older than one already broadcasted
+        self.bus
+            .publish(
+                &address,
+                conn_id,
+                &OutgoingMessage::PresenceArrived {
+                    channel: channel_id.to_owned(),
+                    from: PresenceOwner {
+                        user_id: record.user_id,
+                        conn_id: conn_id.to_string(),
+                    },
+                    payload: record.payload,
+                },
+            )
+            .await
+            .map_err(SetPresenceError::Unpublished)?;
 
         // the subscriber is removed only by this connection's own `leave` or close,
         // which can't run while this write does

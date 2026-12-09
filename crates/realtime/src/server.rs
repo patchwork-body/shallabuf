@@ -9,5 +9,5 @@ mod router;
 mod token_bucket;
 mod transport;
 
-pub use channels::{registry::Registry, storage::RedisStorage};
+pub use channels::{bus::Bus, registry::Registry, storage::RedisStorage};
 pub use listener::WsServer;
