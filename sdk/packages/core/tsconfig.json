@@ -1,0 +1,4 @@
+{
+  "extends": "@shallabuf/typescript/base.json",
+  "include": ["src", "tests"]
+}

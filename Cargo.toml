@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/backoff", "crates/bootstrap", "crates/cfg", "crates/jose", "crates/realtime", "crates/serde-tag-first", "crates/testkit", "crates/tokens"]
+members = ["crates/backoff", "crates/bootstrap", "crates/cfg", "crates/jose", "crates/protocol", "crates/realtime", "crates/serde-tag-first", "crates/testkit", "crates/tokens"]
 resolver = "2"
 
 [workspace.package]
@@ -16,6 +16,7 @@ backoff = { path = "crates/backoff" }
 bootstrap = { path = "crates/bootstrap" }
 cfg = { path = "crates/cfg" }
 jose = { path = "crates/jose" }
+protocol = { path = "crates/protocol" }
 tokens = { path = "crates/tokens" }
 db = { path = "crates/db" }
 testkit = { path = "crates/testkit" }
@@ -60,6 +61,7 @@ redis = { version = "0.32.5", features = ["tokio-comp", "connection-manager"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ts-rs = { version = "12", features = ["no-serde-warnings"] }
 
 # Macros
 proc-macro2 = "1"

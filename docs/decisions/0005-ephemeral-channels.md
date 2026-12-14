@@ -34,7 +34,7 @@ The forces:
    The first `join` to a named channel brings the channel into being,
    and once its last listener leaves, nothing of it remains.
    There's no separate step to create or delete an ephemeral channel.
-   A channel name is UTF-8, isn't empty, and is unique within its app.
+   A channel name is UTF-8, isn't empty, is at most 256 bytes long, and is unique within its app.
    Names are compared byte for byte: case, whitespace and Unicode normalization all count.
    The name appears only in `join` and its reply:
    `joined` gives the channel's id in `as`, derived from the app and the name,
@@ -60,10 +60,11 @@ The forces:
      instead of being refused outright; growing much more is refused.
 
    How each request is checked:
-   - A `join` is refused with `limit_exceeded` when the channel has reached the listener cap.
-   - A write that creates a presence is refused with `limit_exceeded`
+   - A `join` is refused with `join_refused`, code `limit_exceeded`,
+     when the channel has reached the listener cap.
+   - A write that creates a presence is refused with `presence_refused`, code `limit_exceeded`,
      when the channel has reached the state cap.
-   - A write that grows a presence is refused with `limit_exceeded`
+   - A write that grows a presence is refused with `presence_refused`, code `limit_exceeded`,
      when the channel has reached the state cap plus the leeway.
    - A write that keeps a presence's size or shrinks it is never refused for capacity.
 
@@ -77,12 +78,12 @@ The forces:
 
 5. **Messages from the client:**
 
-   | Message          | Fields               | Effect                                              |
-   |------------------|----------------------|-----------------------------------------------------|
-   | `join`           | `channel` (its name) | start listening                                     |
-   | `presence_set`   | `channel`, `payload` | replace the connection's presence                   |
-   | `presence_patch` | `channel`, `payload` | merge into the connection's presence (RFC 7396)     |
-   | `leave`          | `channel`            | stop listening and remove the connection's presence |
+   | Message          | Fields                        | Effect                                              |
+   |------------------|-------------------------------|-----------------------------------------------------|
+   | `join`           | `channel` (its name)          | start listening                                     |
+   | `presence_set`   | `channel`, `payload`, `epoch` | replace the connection's presence                   |
+   | `presence_patch` | `channel`, `payload`, `epoch` | merge into the connection's presence (RFC 7396)     |
+   | `leave`          | `channel`                     | stop listening and remove the connection's presence |
 
    In `join`, `channel` is the channel's name;
    in every later message, it's the id the server gave as `as` in `joined`.
@@ -90,21 +91,48 @@ The forces:
    A presence appears only once its owner writes it:
    joining alone shows nothing to the other members.
 
+   Every message that modifies a presence carries the epoch,
+   which starts at 0 when the connection joins.
+   A refused write moves the epoch on by one,
+   and the node silently ignores any write from another epoch.
+   The client adopts the epoch and the value the refusal carries (rule 11),
+   and drops the writes it sent in between, as the node does.
+
+   ```text
+   client                                                        node
+   epoch  presence                                               epoch  presence
+   0      {x: 1}                                                 0      {x: 1}
+
+   0      {x: 2}         patch {x: 2},   epoch 0  ───────────▶   0      {x: 2}         applied
+   0      {x: 2, pad}    patch {pad},    epoch 0  ───────────▶   1      {x: 2}         refused: too large
+   0      {x: 3, pad}    patch {x: 3},   epoch 0  ───────────▶   1      {x: 2}         ignored: epoch 0 isn't 1
+   1      {x: 2}         ◀───────────  presence_refused, epoch 1, presence {x: 2}
+                         the client adopts both, and with them drops {x: 3}, as the node did
+   1      {x: 4}         patch {x: 4},   epoch 1  ───────────▶   1      {x: 4}         applied
+
+   both hold {x: 4}
+   ```
+
 6. **Messages from the server:**
 
-   | Message             | Fields                       | Meaning                                                        |
-   |---------------------|------------------------------|----------------------------------------------------------------|
-   | `presence_arrived`  | `channel`, `from`, `payload` | a presence appeared or its whole value changed; its full value |
-   | `presence_patched`  | `channel`, `from`, `payload` | a presence changed; merge the change (RFC 7396)                |
-   | `presence_departed` | `channel`, `from`            | a presence's owner left the channel; the presence is gone      |
-   | `joined`            | `channel`, `as`              | your `join` is done; the channel's presences follow            |
-   | `left`              | `channel`                    | your `leave` is done                                           |
-   | `error`             | `channel`, `code`, `message` | a request on that channel was refused                          |
+   | Message             | Fields                                            | Meaning                                                        |
+   |---------------------|---------------------------------------------------|----------------------------------------------------------------|
+   | `presence_arrived`  | `channel`, `from`, `payload`                      | a presence appeared or its whole value changed; its full value |
+   | `presence_patched`  | `channel`, `from`, `payload`                      | a presence changed; merge the change (RFC 7396)                |
+   | `presence_departed` | `channel`, `from`                                 | a presence's owner left the channel; the presence is gone      |
+   | `joined`            | `channel`, `as`                                   | your `join` is done; the channel's presences follow            |
+   | `left`              | `channel`                                         | your `leave` is done                                           |
+   | `join_refused`      | `code`, `message`                                 | your `join` was refused                                        |
+   | `presence_refused`  | `channel`, `code`, `message`, `epoch`, `presence` | your write was refused; adopt `epoch` and `presence`           |
+   | `not_a_member`      | `channel`                                         | your write names a channel the connection isn't in             |
 
    - In `joined`, `channel` is the name from the `join` and `as` is the channel's id.
-     In every other message `channel` is the id,
-     except an `error` refusing a `join`, which carries the name, since no id was given.
-   - A reply can be a few dozen bytes larger than its request, since `joined` adds the id,
+     In every other message with a `channel`, it's the id.
+     `join_refused` has none:
+     the name may be the very thing refused, too long to send back,
+     and the client matches the reply to its `join` by order (rule 10).
+   - A reply can be larger than its request,
+     since `joined` adds the id and `presence_refused` carries the presence,
      so a client accepts messages larger than the node's incoming message limit
      ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
    - `from` is `{ userId, connId }`.
@@ -153,18 +181,22 @@ The forces:
     - A `join` to a channel the connection is already in is answered with `joined`,
       without sending the snapshot again.
     - A `leave` from a channel the connection isn't in is answered with `left`.
-    - So every `join` and `leave` gets exactly one reply,
+    - Every `join` gets exactly one reply, `joined` or `join_refused`,
+      every `leave` gets `left`,
       and a client can match replies to its requests by their order.
-    - A `presence_set` or `presence_patch` to a channel the connection isn't in is refused with `error`.
+    - A `presence_set` or `presence_patch` to a channel the connection isn't in is answered with `not_a_member`.
 
 11. **Refusals.**
-    A request is refused with an `error`, and the presence keeps its previous value:
+    A refused request gets a reply of its own, and the connection carries on.
+    The presence keeps its previous value.
 
-    | Code                   | When                                                                              |
-    |------------------------|-----------------------------------------------------------------------------------|
-    | `invalid_channel_name` | the channel name in a `join` is empty                                             |
-    | `limit_exceeded`       | a ceiling would be passed: the presence's own, or the channel's capacity (rule 3) |
-    | `not_a_member`         | a `presence_set` or `presence_patch` names a channel the connection isn't in      |
+    | Reply              | Refuses                                       | Code                    | When                                                                               |
+    |--------------------|-----------------------------------------------|-------------------------|------------------------------------------------------------------------------------|
+    | `join_refused`     | a `join`                                      | `invalid_channel_name`  | the name is empty                                                                  |
+    | `join_refused`     | a `join`                                      | `channel_name_too_long` | the name is over 256 bytes (rule 1)                                                |
+    | `join_refused`     | a `join`                                      | `limit_exceeded`        | the channel has reached the listener cap (rule 3)                                  |
+    | `presence_refused` | a member's `presence_set` or `presence_patch` | `limit_exceeded`        | a ceiling would be passed: the presence's own, or the channel's state cap (rule 3) |
+    | `not_a_member`     | a `presence_set` or `presence_patch`          |                         | the connection isn't in the channel                                                |
 
     Nothing confirms a successful `presence_set` or `presence_patch`.
 
@@ -227,13 +259,31 @@ The forces:
   so writes would be refused in a channel that is almost empty,
   and a presence that grew earlier can't be shrunk to make room.
 
+- **One `error` message for every refusal.**
+  Rejected: its fields would depend on which request it refuses,
+  since a refused `join` names no channel and a refused write carries an epoch and a value,
+  so most of its fields would be optional,
+  and a client would tell refusals apart by which fields are there.
+  A reply per request makes every field required, and lets a typed client narrow on `type`.
+
 - **Unprefixed message names, such as `set` and `patch`.**
   Rejected: a message's name should say what it changes,
   and any other kind of state in a channel would need the same verbs.
 
 - **A request id echoed in replies, and acknowledgements of success.**
   Rejected: every refusal already names its channel,
-  and a client joins a channel only once at a time.
+  a `join` gets exactly one reply in order,
+  and a refused write puts the client back in step through its epoch (rule 5).
+  Acknowledging every write would double the messages of every writer, and of the node fanning them out.
+
+- **`presence_refused` carrying the node's value, without an epoch.**
+  Rejected: the writes the client sent after the refused one may already be applied when the refusal arrives,
+  so the value it adopts would miss them, and the two would stay apart.
+
+- **Numbering every write, and naming the refused one in its refusal.**
+  The client would apply its later writes again on top of the value the refusal carries.
+  Rejected: the client would keep a log of the writes it sent,
+  and with nothing confirming the accepted ones, it could never drop an entry.
 
 ## Consequences
 
@@ -268,6 +318,10 @@ The forces:
   and every listener receives every writer's changes.
   A listener that can't keep up is closed like any other slow reader
   ([0002](0002-bounded-uncompressed-websocket-traffic.md), rule 4).
+
+- **Writes sent right after a refused one are lost.**
+  The node ignores every write the client sent before it heard of the refusal, about one round trip of them.
+  They were written on top of a value the node never accepted;
 
 - **Intermediate presences can be skipped.**
   Every change replaces or merges into a presence,
