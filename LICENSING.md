@@ -6,7 +6,9 @@ without inheriting any restrictions.
 
 | Path | License | Notes |
 | --- | --- | --- |
-| `api/`, `db/`, `realtime/` | [Elastic License 2.0](LICENSE) | Rust server components |
+| `crates/` | [Elastic License 2.0](LICENSE) | Rust server components, except the two crates below |
+| `crates/protocol/` | [Apache License 2.0](crates/protocol/LICENSE) | The WebSocket protocol's message types, shared by the server and the SDKs |
+| `crates/serde-tag-first/` | [Apache License 2.0](crates/serde-tag-first/LICENSE) | The derive macro `crates/protocol/` parses messages with |
 | `web/` | [Elastic License 2.0](LICENSE) | Web frontend |
 | `sdk/` | [Apache License 2.0](sdk/LICENSE) | Client SDK — permissive, embed freely |
 

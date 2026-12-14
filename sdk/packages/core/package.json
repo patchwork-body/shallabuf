@@ -1,46 +1,45 @@
 {
-  "name": "@shallabuf-sdk/core",
+  "name": "@shallabuf/core",
+  "version": "0.0.0",
+  "description": "Client for the Shallabuf realtime service",
   "license": "Apache-2.0",
-  "version": "0.0.1-beta.8",
-  "private": false,
-  "description": "⚠️ BETA VERSION - APIs are subject to change without notice. Use with caution.",
-  "main": "./dist/index.js",
-  "module": "./dist/index.mjs",
-  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "imports": {
+    "#src/*": "./src/*.ts"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.js"
+      "import": "./dist/index.js"
     }
   },
-  "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts",
-    "version": "changeset version",
-    "publish": "changeset publish",
-    "test": "vitest",
-    "test:cov": "vitest run --coverage"
+  "publishConfig": {
+    "access": "public"
   },
-  "dependencies": {
-    "yjs": "^13.6.26"
+  "scripts": {
+    "build": "tsdown",
+    "fmt": "pnpm -w fmt",
+    "lint": "pnpm -w lint",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:e2e": "vitest run --project e2e",
+    "test:cov": "vitest run --coverage",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.build.json --noEmit"
   },
   "devDependencies": {
-    "@shallabuf-sdk/typescript": "workspace:*",
-    "@vitest/coverage-v8": "^3.1.2",
-    "typescript": "^5.0.0",
-    "vitest": "^3.1.2"
+    "@shallabuf/typescript": "workspace:*",
+    "@types/ws": "^8.18.2",
+    "@vitest/coverage-v8": "^5.1.2",
+    "testcontainers": "^12.2.3",
+    "tsdown": "^0.23.10",
+    "vitest": "^5.1.2",
+    "ws": "^8.23.2"
   },
-  "packageManager": "bun@1.2.12",
-  "keywords": [
-    "shallabuf",
-    "sdk",
-    "core",
-    "beta",
-    "unstable",
-    "pre-release"
-  ],
-  "publishConfig": {
-    "tag": "beta",
-    "access": "public"
+  "engines": {
+    "node": ">=22"
   }
 }

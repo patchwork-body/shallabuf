@@ -1,0 +1,25 @@
+[package]
+name = "protocol"
+description = "The messages a client and a realtime node exchange over a WebSocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gen-ts"
+path = "src/bin/gen-ts.rs"
+
+[dependencies]
+serde.workspace = true
+serde-tag-first.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+ts-rs.workspace = true

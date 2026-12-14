@@ -2,11 +2,11 @@
 #
 # Build context is the workspace root. See the root .dockerignore.
 #
-#   docker buildx build --allow network.host \
-#     -f crates/platform/Dockerfile -t shallabuf-platform .
+#   docker buildx build --allow network.host --build-arg PKG=realtime \
+#     -f crates/realtime/Dockerfile -t shallabuf-realtime .
 #
-#   docker run --rm --network=host --env-file crates/platform/.env \
-#     shallabuf-platform
+#   docker run --rm --network=host --env-file crates/realtime/.env \
+#     shallabuf-realtime
 #
 # --allow network.host is mandatory.
 

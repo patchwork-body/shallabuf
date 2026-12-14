@@ -1,4 +1,8 @@
-components := "api realtime"
+components := "realtime"
+
+# List all available recipes.
+list:
+    @just --list --unsorted
 
 [private]
 _run action *targets:
@@ -27,19 +31,9 @@ lint *targets:
 fmt *targets:
     just _run fmt {{targets}}
 
-# crates/api
-[private]
-_dev-api:
-    systemfd --no-pid -s http::8080 -- cargo watch -x 'run -p api'
-
-[private]
-_lint-api:
-    cargo clippy -p api --all-targets --all-features -- -D warnings
-
-[private]
-_fmt-api:
-    cargo clippy -p api --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
-    cargo fmt -p api
+# Build the Docker image of one or more components (parallel), tagged `shallabuf-<component>:local`. Defaults to all.
+image *targets:
+    just _run image {{targets}}
 
 # crates/realtime
 [private]
@@ -54,3 +48,8 @@ _lint-realtime:
 _fmt-realtime:
     cargo clippy -p realtime --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
     cargo fmt -p realtime
+
+# The SDK's e2e tests run this image: rebuild it after changing the service.
+[private]
+_image-realtime:
+    docker buildx build --allow network.host --build-arg PKG=realtime -f crates/realtime/Dockerfile -t shallabuf-realtime:local --load .
