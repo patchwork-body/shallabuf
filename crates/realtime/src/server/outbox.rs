@@ -1,15 +1,13 @@
 use std::time::Duration;
 
+use protocol::ServerMessage;
 use tokio::{
     sync::mpsc::{self, error::TrySendError},
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use crate::server::protocol::OutgoingMessage;
-
-/// The outbox's receiving end, which the connection's writer sends to the socket.
-pub(super) type Inbox = mpsc::Receiver<Utf8Bytes>;
+use super::inbox::Inbox;
 
 /// Creates a connection's outbox:
 /// holding at most `capacity` messages of at most `max_message_bytes` each, with `wait` limit per send.
@@ -26,7 +24,7 @@ pub(super) fn channel(
             max_message_bytes,
             wait,
         },
-        rx,
+        Inbox::new(rx, max_message_bytes),
     )
 }
 
@@ -72,7 +70,7 @@ impl Outbox {
     /// - `msg` is over the size limit;
     /// - the outbox has no room within its wait;
     /// - the connection has ended;
-    pub(super) async fn send(&self, msg: &OutgoingMessage) -> Result<(), SendError> {
+    pub(super) async fn send(&self, msg: &ServerMessage) -> Result<(), SendError> {
         self.send_serialized(serialize(msg)?).await
     }
 
@@ -86,7 +84,7 @@ impl Outbox {
     /// - a message is over the size limit, before any of them is queued;
     /// - the outbox has no room for all of them within its wait;
     /// - the connection has ended;
-    pub(super) async fn send_all(&self, msgs: &[OutgoingMessage]) -> Result<(), SendError> {
+    pub(super) async fn send_all(&self, msgs: &[ServerMessage]) -> Result<(), SendError> {
         let serialized = msgs
             .iter()
             .map(|msg| self.within_limit(serialize(msg)?))
@@ -143,7 +141,7 @@ impl Outbox {
     }
 
     /// Whether `msg`, serialized, is within the size limit.
-    pub(super) fn fits(&self, msg: &OutgoingMessage) -> bool {
+    pub(super) fn fits(&self, msg: &ServerMessage) -> bool {
         serialize(msg).is_ok_and(|serialized| serialized.len() <= self.max_message_bytes)
     }
 
@@ -160,7 +158,7 @@ impl Outbox {
     }
 }
 
-fn serialize(msg: &OutgoingMessage) -> Result<Utf8Bytes, SendError> {
+fn serialize(msg: &ServerMessage) -> Result<Utf8Bytes, SendError> {
     serde_json::to_string(msg)
         .map(Utf8Bytes::from)
         .map_err(SendError::Unserializable)
@@ -170,8 +168,9 @@ fn serialize(msg: &OutgoingMessage) -> Result<Utf8Bytes, SendError> {
 mod tests {
     use std::time::Duration;
 
+    use protocol::ServerMessage;
+
     use super::{SendError, channel};
-    use crate::server::protocol::OutgoingMessage;
 
     const MAX_MESSAGE_BYTES: usize = 64;
 
@@ -190,11 +189,11 @@ mod tests {
     async fn send_serializes_message() {
         let (outbox, mut inbox) = channel(1, MAX_MESSAGE_BYTES, Duration::from_mins(1));
 
-        outbox.send(&OutgoingMessage::AuthSuccess).await.unwrap();
+        outbox.send(&ServerMessage::AuthSuccess).await.unwrap();
 
         assert_eq!(
             inbox.recv().await.unwrap().as_str(),
-            serde_json::to_string(&OutgoingMessage::AuthSuccess).unwrap()
+            serde_json::to_string(&ServerMessage::AuthSuccess).unwrap()
         );
     }
 
@@ -212,7 +211,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn send_all_queues_more_than_outbox_holds_as_room_is_made() {
         let (outbox, mut inbox) = channel(1, MAX_MESSAGE_BYTES, Duration::from_mins(1));
-        let msgs = [OutgoingMessage::AuthSuccess, OutgoingMessage::AuthPending];
+        let msgs = [ServerMessage::AuthSuccess, ServerMessage::AuthPending];
 
         let reader = tokio::spawn(async move {
             let first = inbox.recv().await.unwrap();
@@ -237,9 +236,9 @@ mod tests {
     async fn send_all_has_one_wait_for_all_messages() {
         let (outbox, mut inbox) = channel(1, MAX_MESSAGE_BYTES, Duration::from_millis(50));
         let msgs = [
-            OutgoingMessage::AuthSuccess,
-            OutgoingMessage::AuthPending,
-            OutgoingMessage::AuthSuccess,
+            ServerMessage::AuthSuccess,
+            ServerMessage::AuthPending,
+            ServerMessage::AuthSuccess,
         ];
 
         // frees a slot every 30ms: each message fits its own wait, all three don't fit one
@@ -290,9 +289,9 @@ mod tests {
     async fn send_all_queues_nothing_when_one_message_is_over_size_limit() {
         let (outbox, mut inbox) = channel(4, MAX_MESSAGE_BYTES, Duration::from_mins(1));
         let msgs = [
-            OutgoingMessage::AuthSuccess,
-            OutgoingMessage::AuthError { code: 4000 },
-            OutgoingMessage::Left {
+            ServerMessage::AuthSuccess,
+            ServerMessage::AuthError { code: 4000 },
+            ServerMessage::Left {
                 channel: "x".repeat(MAX_MESSAGE_BYTES),
             },
         ];
@@ -307,7 +306,7 @@ mod tests {
     #[test]
     fn fits_tells_whether_serialized_message_is_within_size_limit() {
         let (outbox, _inbox) = channel(1, MAX_MESSAGE_BYTES, Duration::from_mins(1));
-        let left = |len: usize| OutgoingMessage::Left {
+        let left = |len: usize| ServerMessage::Left {
             channel: "x".repeat(len),
         };
         let envelope = serde_json::to_string(&left(0)).unwrap().len();
