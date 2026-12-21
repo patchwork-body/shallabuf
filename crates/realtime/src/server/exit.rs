@@ -1,4 +1,6 @@
-use crate::server::{outbox, protocol::StatusCode, transport::SendError};
+use protocol::StatusCode;
+
+use crate::server::{outbox, transport::SendError};
 
 /// How a connection ends.
 pub(super) enum Exit {

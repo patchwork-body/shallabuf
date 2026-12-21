@@ -4,8 +4,9 @@ use std::panic::AssertUnwindSafe;
 
 use anyhow::anyhow;
 use futures_util::FutureExt;
+use protocol::StatusCode;
 use tokio::{net::TcpStream, time::Instant};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message, error::CapacityError};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use tracing::{debug, error};
 
@@ -18,8 +19,8 @@ use crate::{
         auth_state::AuthState,
         channels::registry::Registry,
         exit::Exit,
-        outbox::{self, Inbox, Outbox},
-        protocol::{IncomingMessage, StatusCode},
+        inbox::Inbox,
+        outbox::{self, Outbox},
         router::{self, Ctx},
         transport::{Reader, Transport, Writer},
     },
@@ -147,10 +148,17 @@ async fn reader_loop(
                     anyhow!("token expired without a renewal")
                 ),
             },
-            msg = reader.recv() => {
-                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+            incoming = reader.recv() => {
+                last_msg_received_at = Instant::now();
 
-                if let Some(exit) = on_received(msg, &mut ctx, &mut last_msg_received_at).await {
+                let msg = match incoming {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => continue, // ping/pong/close
+                    Err(exit) => break exit,
+                };
+
+                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+                if let Err(exit) = router::route(msg, &mut ctx).await {
                     break exit;
                 }
             }
@@ -165,7 +173,8 @@ async fn reader_loop(
     }
 }
 
-/// Sends whatever `inbox` holds to the socket, FIFO.
+/// Sends whatever `inbox` holds to the socket, FIFO,
+/// with messages that are already waiting batched together by [`Inbox::next_frame`].
 /// Ends only when a [`Writer::send`] call fails.
 async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static ServerConfig) -> Exit {
     let period = config.ping_interval();
@@ -181,52 +190,11 @@ async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static Ser
                     break Exit::from(e);
                 }
             }
-            Some(text) = inbox.recv() => {
+            Some(text) = inbox.next_frame() => {
                 if let Err(e) = writer.send(Message::Text(text)).await {
                     break Exit::from(e);
                 }
             }
         }
-    }
-}
-
-/// Handles whatever the client sent.
-async fn on_received(
-    msg: Option<Result<Message, WsError>>,
-    ctx: &mut Ctx<'_>,
-    last_msg_received_at: &mut Instant,
-) -> Option<Exit> {
-    match msg {
-        Some(Ok(msg)) if msg.is_text() || msg.is_binary() => {
-            *last_msg_received_at = Instant::now();
-
-            let incoming_message = match &msg {
-                Message::Text(text) => serde_json::from_str::<IncomingMessage>(text).ok(),
-                _ => None,
-            };
-
-            match incoming_message {
-                Some(incoming_message) => router::route(incoming_message, ctx).await.err(),
-                None => Some(Exit::close(
-                    StatusCode::UnsupportedData,
-                    anyhow!("peer sent a message the protocol doesn't define"),
-                )),
-            }
-        }
-        // ping/pong/close: handled by tungstenite
-        Some(Ok(_)) => {
-            *last_msg_received_at = Instant::now();
-            None
-        }
-        // over the frame or message limit
-        Some(Err(e @ WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
-            Some(Exit::close(
-                StatusCode::MessageTooBig,
-                anyhow::Error::from(e).context("peer exceeded size limit"),
-            ))
-        }
-        // stream is broken: nothing to close
-        Some(Err(e)) => Some(Exit::Drop(e.into())),
-        None => Some(Exit::ClientClosed),
     }
 }

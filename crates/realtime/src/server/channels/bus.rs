@@ -1,12 +1,11 @@
 use anyhow::{Context, bail};
 use async_nats::{HeaderMap, Subscriber, connection::State};
+use protocol::ServerMessage;
 use tokio::time::timeout;
 
 use super::ChannelAddress;
-use crate::{
-    config::NatsConfig,
-    server::{connection::ConnId, protocol::OutgoingMessage},
-};
+
+use crate::{config::NatsConfig, server::connection::ConnId};
 
 /// The header naming the connection a published message comes from.
 const CONN_ID_HEADER: &str = "Conn-Id";
@@ -77,7 +76,7 @@ impl Bus {
         &self,
         address: &ChannelAddress,
         from: &ConnId,
-        msg: &OutgoingMessage,
+        msg: &ServerMessage,
     ) -> anyhow::Result<()> {
         if self.client.connection_state() != State::Connected {
             bail!("publishing to {address}: not connected to NATS");

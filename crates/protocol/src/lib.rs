@@ -1,6 +1,4 @@
 //! The messages a client and a server node exchange over a WebSocket.
-//!
-//! Every message, in either direction, is a JSON object whose first key is `type`.
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -96,6 +94,8 @@ pub enum ServerMessage {
         from: PresenceOwner,
     },
     JoinRefused {
+        /// The name the client asked to join.
+        channel: String,
         code: JoinRefusal,
         message: String,
     },
@@ -217,6 +217,7 @@ mod tests {
     #[test]
     fn join_refused_serialization() {
         let json = serde_json::to_string(&ServerMessage::JoinRefused {
+            channel: String::new(),
             code: JoinRefusal::InvalidChannelName,
             message: "channel name is empty".to_owned(),
         })
@@ -224,7 +225,7 @@ mod tests {
 
         assert_eq!(
             json,
-            r#"{"type":"join_refused","code":"invalid_channel_name","message":"channel name is empty"}"#
+            r#"{"type":"join_refused","channel":"","code":"invalid_channel_name","message":"channel name is empty"}"#
         );
     }
 
@@ -420,6 +421,7 @@ mod tests {
                 from: owner(),
             },
             ServerMessage::JoinRefused {
+                channel: "canvas:42".to_owned(),
                 code: JoinRefusal::ChannelNameTooLong,
                 message: "too long".to_owned(),
             },

@@ -122,17 +122,17 @@ The forces:
    | `presence_departed` | `channel`, `from`                                 | a presence's owner left the channel; the presence is gone      |
    | `joined`            | `channel`, `as`                                   | your `join` is done; the channel's presences follow            |
    | `left`              | `channel`                                         | your `leave` is done                                           |
-   | `join_refused`      | `code`, `message`                                 | your `join` was refused                                        |
+   | `join_refused`      | `channel`, `code`, `message`                      | your `join` was refused                                        |
    | `presence_refused`  | `channel`, `code`, `message`, `epoch`, `presence` | your write was refused; adopt `epoch` and `presence`           |
    | `not_a_member`      | `channel`                                         | your write names a channel the connection isn't in             |
 
-   - In `joined`, `channel` is the name from the `join` and `as` is the channel's id.
+   - In `joined` and `join_refused`, `channel` is the name from the `join`,
+     and `as` in `joined` is the channel's id.
      In every other message with a `channel`, it's the id.
-     `join_refused` has none:
-     the name may be the very thing refused, too long to send back,
-     and the client matches the reply to its `join` by order (rule 10).
    - A reply can be larger than its request,
-     since `joined` adds the id and `presence_refused` carries the presence,
+     since `joined` adds the id,
+     `join_refused` sends the name back, however long,
+     and `presence_refused` carries the presence,
      so a client accepts messages larger than the node's incoming message limit
      ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
    - `from` is `{ userId, connId }`.
@@ -146,10 +146,13 @@ The forces:
      whenever another connection's presence in the channel appears, changes or goes away.
      A presence that was there before the `join` arrives the same way as one that appears later.
    - Several messages can share one WebSocket message, as a JSON array, in the order they're read.
-     The server sends `joined` and the presences after it this way.
+     The server sends this way whatever is already waiting to go out to a connection,
+     such as `joined` and the presences after it.
      Such a message is never larger than the node's incoming message limit
      ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
      A lone message is sent as a JSON object.
+     A reply to `auth` is always sent alone, as a JSON object:
+     a client waiting for one reads no array.
    - On `leave`, the server removes the connection's presence,
      stops accepting or sending anything for the channel on that connection,
      and then sends `left`.

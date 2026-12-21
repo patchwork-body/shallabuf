@@ -1,23 +1,27 @@
-use anyhow::Context;
+use std::vec::IntoIter;
+
+use anyhow::{Context, anyhow};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
+use protocol::{ClientMessage, StatusCode};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
-        Error as WsError, Message,
+        Error as WsError, Message, Utf8Bytes,
+        error::CapacityError,
         handshake::server::{ErrorResponse, Request, Response},
         http,
-        protocol::WebSocketConfig,
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::ServerConfig,
-    server::{protocol::StatusCode, token_bucket::TokenBucket},
+    server::{exit::Exit, token_bucket::TokenBucket},
 };
 
 pub(super) async fn reject_connection(
@@ -74,6 +78,7 @@ pub(super) struct Transport;
 pub(super) struct Reader {
     stream: SplitStream<WebSocketStream<TcpStream>>,
     token_bucket: TokenBucket,
+    pending_messages: IntoIter<ClientMessage>,
 }
 
 /// The sending half of a [`Transport`].
@@ -113,6 +118,7 @@ impl Transport {
             Reader {
                 stream,
                 token_bucket,
+                pending_messages: IntoIter::default(),
             },
             Writer {
                 sink,
@@ -124,9 +130,54 @@ impl Transport {
 }
 
 impl Reader {
-    /// The next frame from the peer, once the token bucket allows a read.
-    pub(super) async fn recv(&mut self) -> Option<Result<Message, WsError>> {
-        self.token_bucket.throttle(self.stream.next()).await
+    pub(super) async fn recv(&mut self) -> Result<Option<ClientMessage>, Exit> {
+        self.token_bucket
+            .throttle(async {
+                if let Some(msg) = self.pending_messages.next() {
+                    return Ok(Some(msg));
+                }
+
+                // an exhausted `IntoIter` still holds its batch's buffer: drop it before waiting for the next frame
+                self.pending_messages = IntoIter::default();
+
+                match self.stream.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let batched = text.trim_start().starts_with('[');
+
+                        let msg = if batched {
+                            serde_json::from_str::<Vec<ClientMessage>>(&text)
+                                .ok()
+                                .and_then(|batch| {
+                                    self.pending_messages = batch.into_iter();
+                                    self.pending_messages.next()
+                                })
+                        } else {
+                            serde_json::from_str(&text).ok()
+                        };
+
+                        msg.map(Some).ok_or_else(|| {
+                            Exit::close(
+                                StatusCode::UnsupportedData,
+                                anyhow!("peer sent a message the protocol doesn't define"),
+                            )
+                        })
+                    }
+                    Some(Ok(Message::Binary(_))) => Err(Exit::close(
+                        StatusCode::UnsupportedData,
+                        anyhow!("peer sent a message the protocol doesn't define"),
+                    )),
+                    None => Err(Exit::ClientClosed),
+                    Some(Ok(_)) => Ok(None),
+                    Some(Err(e @ WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
+                        Err(Exit::close(
+                            StatusCode::MessageTooBig,
+                            anyhow::Error::from(e).context("peer exceeded size limit"),
+                        ))
+                    }
+                    Some(Err(e)) => Err(Exit::Drop(e.into())),
+                }
+            })
+            .await
     }
 }
 
@@ -147,7 +198,10 @@ impl Writer {
     pub(super) async fn close(mut self, code: StatusCode) -> anyhow::Result<()> {
         tokio::time::timeout(
             self.config.close_timeout(),
-            self.sink.send(Message::Close(Some(code.close_frame()))),
+            self.sink.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code.code()),
+                reason: Utf8Bytes::from_static(code.reason()),
+            }))),
         )
         .await
         .context("close timed out, peer not reading")?
