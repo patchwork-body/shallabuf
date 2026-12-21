@@ -5,6 +5,7 @@ use std::{
 
 use anyhow::Context;
 use futures_util::{StreamExt, future::join_all};
+use protocol::{PresenceOwner, ServerMessage};
 use serde_json::{Map, Value, value::RawValue};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -18,13 +19,10 @@ use super::{
     storage::{self, PresenceRecord, PresenceStorage},
     subscribers::{Delivery, Presence, Subscriber, Subscribers},
 };
+
 use crate::{
     config::Config,
-    server::{
-        connection::ConnId,
-        outbox::Outbox,
-        protocol::{OutgoingMessage, PresenceOwner},
-    },
+    server::{connection::ConnId, outbox::Outbox},
 };
 
 /// Why a presence write failed.
@@ -397,7 +395,7 @@ impl Registry {
             .await
             .map_err(WritePresenceError::Unstored)?;
 
-        let msg = OutgoingMessage::PresenceArrived {
+        let msg = ServerMessage::PresenceArrived {
             channel: channel_id.to_owned(),
             from: PresenceOwner {
                 user_id: record.user_id,
@@ -494,13 +492,13 @@ impl Registry {
         };
 
         let msg = if patch_as_first_presence {
-            OutgoingMessage::PresenceArrived {
+            ServerMessage::PresenceArrived {
                 channel,
                 from,
                 payload: record.payload,
             }
         } else {
-            OutgoingMessage::PresencePatched {
+            ServerMessage::PresencePatched {
                 channel,
                 from,
                 payload: patch,
@@ -575,7 +573,7 @@ impl Registry {
                 .iter()
                 .zip(&addresses)
                 .map(|(channel_id, address)| async move {
-                    let departed = OutgoingMessage::PresenceDeparted {
+                    let departed = ServerMessage::PresenceDeparted {
                         channel: channel_id.clone(),
                         from: PresenceOwner {
                             user_id: user_id.to_owned(),

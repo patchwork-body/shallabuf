@@ -1,14 +1,13 @@
 use anyhow::anyhow;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use protocol::{JoinRefusal, PresenceOwner, PresenceRefusal, ServerMessage, StatusCode};
 use sha2::{Digest, Sha256};
 
 use serde_json::value::RawValue;
 
 use super::{Ctx, authenticated};
-use crate::server::{
-    exit::Exit,
-    protocol::{ErrorCode, OutgoingMessage, PresenceOwner, StatusCode, ToErrorCode},
-};
+
+use crate::server::{channels::registry::WritePresenceError, exit::Exit};
 
 /// Length of a channel id: 128 bits in base64url without padding.
 const CHANNEL_ID_LEN: usize = 22;
@@ -18,9 +17,9 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
     if channel.is_empty() {
         ctx.outbox
-            .send(&OutgoingMessage::Error {
+            .send(&ServerMessage::JoinRefused {
                 channel,
-                code: ErrorCode::InvalidChannelName,
+                code: JoinRefusal::InvalidChannelName,
                 message: "channel name is empty".to_owned(),
             })
             .await?;
@@ -30,9 +29,9 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
     let hash = Sha256::digest(channel.as_bytes());
     let id = URL_SAFE_NO_PAD.encode(&hash[..16]); // == `CHANNEL_ID_LEN`
-    let joined = OutgoingMessage::Joined {
+    let joined = ServerMessage::Joined {
         channel,
-        _as: id.clone(),
+        id: id.clone(),
     };
 
     // pre-check that `joined` message fits our per message limit,
@@ -70,7 +69,7 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     msgs.extend(
         snapshot
             .into_iter()
-            .map(|presence| OutgoingMessage::PresenceArrived {
+            .map(|presence| ServerMessage::PresenceArrived {
                 channel: id.clone(),
                 from: PresenceOwner {
                     user_id: presence.record.user_id,
@@ -100,7 +99,7 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
         .await;
 
     // behind every update already queued for the channel: nothing about it follows `left`
-    ctx.outbox.send(&OutgoingMessage::Left { channel }).await?;
+    ctx.outbox.send(&ServerMessage::Left { channel }).await?;
 
     Ok(())
 }
@@ -124,18 +123,22 @@ pub(super) async fn set_presence(
         )
         .await
     {
-        // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        let Some(code) = e.to_error_code() else {
-            return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
+        let reply = match e {
+            WritePresenceError::NotAMember => ServerMessage::NotAMember { channel },
+            WritePresenceError::TooLarge { .. } => ServerMessage::PresenceRefused {
+                channel,
+                code: PresenceRefusal::LimitExceeded,
+                message: e.to_string(),
+                epoch: 0,
+                presence: RawValue::NULL.to_owned(),
+            },
+            // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+            WritePresenceError::Unstored(_) | WritePresenceError::Unpublished(_) => {
+                return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
+            }
         };
 
-        ctx.outbox
-            .send(&OutgoingMessage::Error {
-                channel,
-                code,
-                message: e.to_string(),
-            })
-            .await?;
+        ctx.outbox.send(&reply).await?;
     }
 
     Ok(())
@@ -160,18 +163,22 @@ pub(super) async fn patch_presence(
         )
         .await
     {
-        // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        let Some(code) = e.to_error_code() else {
-            return Err(Exit::Drop(anyhow!(e).context("patching a presence")));
+        let reply = match e {
+            WritePresenceError::NotAMember => ServerMessage::NotAMember { channel },
+            WritePresenceError::TooLarge { .. } => ServerMessage::PresenceRefused {
+                channel,
+                code: PresenceRefusal::LimitExceeded,
+                message: e.to_string(),
+                epoch: 0,
+                presence: RawValue::NULL.to_owned(),
+            },
+            // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+            WritePresenceError::Unstored(_) | WritePresenceError::Unpublished(_) => {
+                return Err(Exit::Drop(anyhow!(e).context("patching a presence")));
+            }
         };
 
-        ctx.outbox
-            .send(&OutgoingMessage::Error {
-                channel,
-                code,
-                message: e.to_string(),
-            })
-            .await?;
+        ctx.outbox.send(&reply).await?;
     }
 
     Ok(())

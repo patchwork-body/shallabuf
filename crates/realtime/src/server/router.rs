@@ -3,17 +3,14 @@ mod channel;
 
 use anyhow::anyhow;
 use jose::verifying::KeySet;
+use protocol::{ClientMessage, ServerMessage, StatusCode};
 use tracing::debug;
 
 use crate::{
     auth::{jwks::Keyring, session::Session},
     server::{
-        auth_state::AuthState,
-        channels::registry::Registry,
-        connection::ConnId,
-        exit::Exit,
-        outbox::Outbox,
-        protocol::{IncomingMessage, OutgoingMessage, StatusCode, ToStatusCode},
+        auth_state::AuthState, channels::registry::Registry, codes::ToStatusCode,
+        connection::ConnId, exit::Exit, outbox::Outbox,
     },
 };
 
@@ -58,17 +55,17 @@ impl<'a> Ctx<'a> {
     }
 }
 
-pub(super) async fn route(msg: IncomingMessage, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
+pub(super) async fn route(msg: ClientMessage, ctx: &mut Ctx<'_>) -> Result<(), Exit> {
     match msg {
-        IncomingMessage::Auth { token } => auth::auth(&token, ctx).await,
-        IncomingMessage::Join { channel } => channel::join(channel, ctx).await,
-        IncomingMessage::Leave { channel } => channel::leave(channel, ctx).await,
-        IncomingMessage::PresenceSet { channel, payload } => {
-            channel::set_presence(channel, payload, ctx).await
-        }
-        IncomingMessage::PresencePatch { channel, payload } => {
-            channel::patch_presence(channel, payload, ctx).await
-        }
+        ClientMessage::Auth { token } => auth::auth(&token, ctx).await,
+        ClientMessage::Join { channel } => channel::join(channel, ctx).await,
+        ClientMessage::Leave { channel } => channel::leave(channel, ctx).await,
+        ClientMessage::PresenceSet {
+            channel, payload, ..
+        } => channel::set_presence(channel, payload, ctx).await,
+        ClientMessage::PresencePatch {
+            channel, payload, ..
+        } => channel::patch_presence(channel, payload, ctx).await,
     }
 }
 
@@ -82,7 +79,7 @@ pub(super) async fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(),
                     pending_token: None,
                     conn_id: ConnId::new(),
                 };
-                ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
+                ctx.outbox.send(&ServerMessage::AuthSuccess).await?;
 
                 Ok(())
             }
@@ -101,14 +98,14 @@ pub(super) async fn keys_changed(ctx: &mut Ctx<'_>, keys: &KeySet) -> Result<(),
                 .map(|token| session.renew(&token, keys))
             {
                 Some(Ok(())) => {
-                    ctx.outbox.send(&OutgoingMessage::AuthSuccess).await?;
+                    ctx.outbox.send(&ServerMessage::AuthSuccess).await?;
 
                     return Ok(());
                 }
                 Some(Err(e)) => {
                     debug!("pending renewal rejected: {e}");
 
-                    Some(OutgoingMessage::AuthError {
+                    Some(ServerMessage::AuthError {
                         code: e.to_status_code().code(),
                     })
                 }

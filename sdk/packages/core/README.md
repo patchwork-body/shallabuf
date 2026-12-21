@@ -12,149 +12,198 @@ import { createClient } from "@shallabuf/core";
 const client = createClient({
   url: "wss://realtime.shallabuf.com",
   // Ask your own backend, which issues the token for the signed-in user.
-  getToken: async () => (await fetch("/api/token", { method: "POST" })).text(),
+  // `signal` aborts when `disconnect` is called first.
+  getToken: async (signal) => (await fetch("/api/token", { method: "POST", signal })).text(),
 });
 
-client.connect();
+const canvas = client.channels.join("canvas:42");
 
-const canvas = client.channels.join<{ x: number; y: number }>("canvas:42");
+canvas.presences.own.set({ x: 10, y: 20 });
+canvas.presences.own.patch({ x: 11 });
 
-canvas.setPresence({ x: 10, y: 20 });
-canvas.patchPresence({ x: 11 });
+await client.connect();
 
-canvas.onChange(() => {
-  // own: this connection's presence
-  // others: every other connection's, by connection id
-  console.log(canvas.own, canvas.others);
-});
+// every other connection's presence, by connection id: one user on two tabs has two
+canvas.presences.others.byConnection;
 
 canvas.leave();
-client.disconnect();
+await client.disconnect();
 ```
 
-## What the client does on its own
+A channel can be joined and written to before `connect`:
+the client sends everything once a connection is open.
 
-| Situation                                    | Behaviour                                                              |
-| -------------------------------------------- | ---------------------------------------------------------------------- |
-| The socket opens                             | Sends the token first, and waits for the service to accept it.         |
-| The connection is authenticated              | Joins every channel the app asked for.                                 |
-| The connection is lost, or its token expired | Reconnects with a new token, after a random and growing wait.          |
-| A new connection is authenticated            | Joins the channels again, and sends each one's own presence again.     |
-| The token nears its expiry                   | Calls `getToken` and renews the session on the same connection.        |
-| The app writes presences in quick succession | Sends one every 50 ms at most, with the result of all written since.   |
-| The service refuses a presence               | Reports it as the channel's `error`, and puts `own` back as it was.    |
-| The service closes for the client's fault    | Stops, with the close code in `client.error`: a retry would end alike. |
+## Options
 
-A presence written before its channel is joined is sent once it is,
-so `join` and `setPresence` can follow each other directly.
+| Option                | Default | Meaning                                                                                   |
+| --------------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `url`                 |         | The service's `ws:` or `wss:` address. `createClient` throws a `TypeError` for any other. |
+| `getToken`            |         | Fetches the access token for a connection.                                                |
+| `maxConnectAttempts`  | 5       | How many tries opening a connection gets, and renewing its token.                         |
+| `disconnectTimeoutMs` | 5000    | How long `disconnect` waits for the service to answer its close.                          |
+| `batchWaitMs`         | 10      | How long messages wait for more before they're sent; each new one starts the wait again.  |
+| `maxBatchWaitMs`      | 50      | How long the oldest message waits at most, however many keep coming.                      |
+| `maxMessageBytes`     | 65536   | The most bytes one WebSocket message holds; more waiting are sent at once, in several.    |
 
-## State
+`createClient` throws a `TypeError` for a timing that can't work:
+one that isn't a positive number, or a `batchWaitMs` over `maxBatchWaitMs`.
+
+## Status
 
 `client.status` is one of:
 
 - `idle`: no connection, and none under way: before the first `connect`, and after a `disconnect`.
-- `connecting`: about to open a socket, waiting for a token or for the next attempt's turn.
-- `authenticating`: a socket exists, and the service has not accepted the token yet.
-- `connected`: authenticated.
-- `disconnecting`: `disconnect` was called, and the socket has not closed yet.
-- `closed`: the client stopped trying, for the reason in `client.error`.
+- `connecting`: opening a connection on `connect`.
+- `reconnecting`: opening a connection in place of one that ended.
+- `open`: authenticated, and sending.
+- `disconnecting`: `disconnect` closed the connection, and the service hasn't answered yet.
+- `closed`: the client stopped trying; `connect` starts again.
 
-`client.attempt` is 0 for the first try and grows by one on each retry.
-It is 0 again once a connection has stayed up for 10 seconds.
+| Call         | Resolves                                   | Rejects                                                                             |
+| ------------ | ------------------------------------------ | ----------------------------------------------------------------------------------- |
+| `connect`    | once `open`, however many tries that takes | with the last try's error once they are used up, or an `AbortError` on `disconnect` |
+| `disconnect` | once `idle`                                | never                                                                               |
 
-`client.error` is `{ code, reason }` in two cases, and `null` otherwise:
+A second `connect` while one is under way gets the same promise,
+and `connect` on an open client resolves at once.
+`connect` while `disconnecting` rejects at once.
+`disconnect` waits `disconnectTimeoutMs` at most for the service's answer:
+on a dead network it never comes.
 
-- while `closed`: the code the service closed the connection with, e.g. `4003` for an invalid token,
-  or 0 when the runtime refused to open a socket at all.
-- while `connected`: the refusal of the token's last renewal, until one is accepted.
-  The connection carries on until the token it had expires.
-
-`disconnect` asks the service to close the connection:
-the status is `disconnecting` until it has closed, and `idle` after.
-Before there is a socket, the status is `idle` at once.
-The channels are no longer joined from the moment it is called.
-`connect` starts a connection from `idle` and from `closed`.
-
-## Waiting
-
-`connect` and `disconnect` each return a promise, for an app that waits for the outcome.
-Neither has to be awaited: `client.status` and `onStateChange` report the same outcome.
+`client.on("status", listener)` hears every change of `client.status`,
+and returns the function that stops it:
 
 ```ts
-try {
-  await client.connect();
-  // connected
-} catch (error) {
-  // the client stopped trying: client.error says why, unless disconnect was called
-}
-
-await client.disconnect();
-// idle
-await client.connect();
+client.on("status", ({ status, previous }) => {
+  // e.g. show "reconnecting…" while status is "reconnecting"
+});
 ```
 
-| Promise of   | Resolves                                           | Rejects                                                                        |
-| ------------ | -------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `connect`    | once `connected`, however many attempts that takes | when the status becomes `closed`, or `disconnect` is called before it resolves |
-| `disconnect` | once `idle`                                        | never                                                                          |
+A listener runs in a microtask after the change, once the client has finished the step that made it,
+so it may call `connect` or `disconnect`;
+`client.status` may have moved on since, and the event says which change it reports.
 
-A `connect` called while the status is `disconnecting` is rejected at once.
-That status lasts 5 seconds at most:
-on a dead network the close is never answered, and the client stops waiting for it.
-The promise of `connect` stays pending while the client keeps trying:
-an app with a deadline races it against a timer of its own.
-A reconnection the client starts on its own is no call of the app's, and shows in `client.status` only.
+## What the client does on its own
 
-## How a connection ends
+| Situation                                                              | Behaviour                                                                                                      |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| A socket opens                                                         | Sends the token alone, and waits for the service to accept it.                                                 |
+| A try fails: the token fetch, the socket, the token                    | Tries again with backoff and a new token, up to `maxConnectAttempts` tries.                                    |
+| The runtime refuses the socket, e.g. `ws://` from an `https://` page   | Stops at once: it refuses every time.                                                                          |
+| The service closes for the client's fault (1003, 1008, 1009)           | Stops at once: another try would end the same way.                                                             |
+| An open connection ends with 1001, 1006, 1011, 1012, 1013 or 4000–4002 | Reconnects with a new token.                                                                                   |
+| An open connection ends with any other code                            | Stops: the status is `closed`.                                                                                 |
+| A new connection opens                                                 | Joins again every channel the app is in, and sends each one's presence whole.                                  |
+| The token nears its expiry                                             | Calls `getToken` at about half the lifetime left, with jitter, and renews on the same connection.              |
+| A renewal fails                                                        | Tries again with backoff, up to `maxConnectAttempts` tries; then the connection lives until the token expires. |
 
-A connection ends in one way, whoever closed it:
-a `disconnecting` client becomes `idle`, and after any other close the client reconnects,
-unless the close code says a new connection would end the same way.
+## Sending
 
-## Listeners
+Every message but `auth` goes through one queue, which sends them as JSON arrays:
+once nothing new has come for `batchWaitMs`, `maxBatchWaitMs` after the oldest at most,
+or at once when they're over `maxMessageBytes`.
+A batch saves round trips, not rate:
+the service charges each message in it against the connection's rate,
+so an app throttles writes that come as often as pointer events.
+A message over `maxMessageBytes` goes out on its own,
+and the service closes the connection with 1009 for it.
+That is a bug in the app, e.g. a presence too large for one message,
+so the client stays `closed`: a new connection would send the presence again.
 
-`client.onStateChange` and `channel.onChange` call a listener after every change,
-and return the function that stops it.
-A channel's `others` is replaced by a new map on every change, never changed in place.
-Changes to `others` that arrive together reach a listener as one:
-the snapshot after a join is one call, however many presences it brings.
+The queue holds messages while no connection is open,
+and drops them when a connection closes:
+a new connection starts from the channels and their presences, not from what the last one had yet to send.
 
-## What happened, and what is
+## Channels
 
-A channel tells the app about the service's messages in two ways.
-
-`onChange` and the channel's fields say what is true now: `joined`, `own`, `others`, `error`.
-Rendering reads these.
-
-The other listeners say what happened, one call for each message from the service:
+`client.channels.join(name)` returns the channel for `name`,
+the same one every time while the client has it.
+It throws a `TypeError` for an empty name, or one over 256 bytes of UTF-8.
+`channel.leave()` takes the connection out of it.
+Once the service confirms, or the connection ends while leaving,
+the client drops the channel, and `channel.on("left", listener)` hears of it:
 
 ```ts
-canvas.onJoined(() => {});
-canvas.onPresenceArrived((presence) => {}); // { connId, userId, payload }
-canvas.onPresencePatched((presence, patch) => {}); // the presence after the patch, and the patch
-canvas.onPresenceDeparted((presence) => {}); // the last presence of a connection that is gone
-canvas.onError((error) => {}); // { code, message }
+canvas.on("left", ({ message }) => {
+  // message: the `left` as it came, or `null` when the connection ended while leaving
+  // joining the name again makes a new channel
+});
 ```
 
-Each returns the function that stops it.
-The fields are already up to date when a listener runs.
+A channel asks the service for one change at a time, and the service answers each:
 
-A reconnection joins the channel again, and the service sends every presence still in it again:
-`onPresenceArrived` hears them a second time, and nothing is heard of the ones that left meanwhile.
+- A `leave()` made while joining goes out once the service has joined the channel.
+- A `join(name)` made while leaving goes out once the service has left it.
+- The last call wins: `join`, `leave`, `join` before any answer leaves the channel joined.
 
-## Pacing
+`channel.id` is the id the service gave the channel, `null` until it's joined and once it's left.
+A channel the service refuses to join is dropped: no later connection joins it.
+`channel.on("refused", listener)` hears of it, with the `join_refused` as it came:
 
-The service reads 20 messages a second from a connection after a burst of 100,
-and leaves a faster sender's messages unread until their turn.
-The client sends one presence message every 50 ms at most, over all channels,
-so `setPresence` and `patchPresence` can be called on every pointer event.
-The presences written in between go out as one message, and `own` shows each at once.
+```ts
+canvas.on("refused", ({ message }) => {
+  // message.code, e.g. `limit_exceeded`; joining the name again makes a new channel
+});
+```
+
+`disconnect` drops every channel, and leaves each one as `left` would, without the event:
+its own presence stops sending, and its others depart with `message: null`.
+
+## Presences
+
+`channel.presences.own` is this connection's presence in the channel:
+
+- `value`: the presence as the app last wrote it, `null` before any write.
+- `set(payload)`: replaces it.
+- `patch(payload)`: merges into it, as [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396) defines: `null` removes a member.
+
+Writes are sent once the channel is joined, and only then;
+writes made before go out whole, as one message.
+When the service refuses a write, `value` becomes what the service holds,
+and `own.on("refused", listener)` hears of it:
+
+```ts
+canvas.presences.own.on("refused", ({ value, message }) => {
+  // value: the presence now, as the service holds it
+  // message: the `presence_refused` as it came, e.g. its `code`, `limit_exceeded`
+});
+```
+
+`channel.presences.others` holds every other connection's presence,
+the same user's other connections included:
+`byConnection` maps each connection id to its presence.
+They are cleared once the channel is left, and when the connection ends;
+the next join brings every presence in the channel again.
+
+`others.on(event, listener)` calls `listener` after each change, once `byConnection` shows it,
+and returns the function that stops it:
+
+```ts
+const stop = canvas.presences.others.on("updated", ({ presence, message }) => {
+  // presence: the presence after the change
+  // message: the service's message as it came, e.g. a `presence_patched` and its patch
+});
+```
+
+| Event      | When                                                   | `message`                                                                           |
+| ---------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| `arrived`  | a connection's presence appears                        | the `presence_arrived`                                                              |
+| `updated`  | a presence held changes: replaced whole, or patched    | the `presence_arrived` or `presence_patched`                                        |
+| `departed` | a presence goes away, and `presence` is as it last was | the `presence_departed`, or `null` when the connection itself is out of the channel |
+
+When the channel is left, or the connection ends, every presence departs with `message: null`,
+and after a reconnect each one arrives again.
+A listener that throws doesn't stop the others:
+its error is reported like any uncaught one, to `window`'s `error` event in a browser,
+and as `uncaughtException` in Node, which ends the process unless the app handles it.
 
 ## Tokens
 
 `getToken` returns the access token as a string.
-The client reads the token's `exp` claim to time its renewal, at 80% of the lifetime left,
-and checks nothing else about it.
+The client reads the token's `exp` claim to time its renewal, and checks nothing else about it.
+The renewal comes at half the lifetime left, a tenth of it earlier or later at random,
+so clients that connected together don't all renew together.
+A token without `exp` is never renewed.
 
 ## Development
 
@@ -162,6 +211,8 @@ and checks nothing else about it.
 pnpm install
 pnpm test
 pnpm test:unit   # the module tests alone, without Docker
+pnpm test:e2e    # the client's tests, against the service in Docker
+pnpm test:cov
 pnpm typecheck   # the library's source is checked a second time without Node's types
 pnpm lint
 pnpm fmt
