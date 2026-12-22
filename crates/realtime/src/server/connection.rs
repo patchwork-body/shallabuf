@@ -80,7 +80,7 @@ async fn connection_loop(
     let mut auth_state = AuthState::WaitingRoom;
     let (outbox, inbox) = outbox::channel(
         config.max_outbox_messages(),
-        config.max_message_bytes(),
+        config.max_outgoing_message_bytes(),
         config.send_timeout(),
     );
 

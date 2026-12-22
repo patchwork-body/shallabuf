@@ -12,6 +12,9 @@ use ts_rs::TS;
 /// A longer one is refused with [`JoinRefusal::ChannelNameTooLong`].
 pub const MAX_CHANNEL_NAME_BYTES: usize = 256;
 
+/// Extra fields that server adds to the outgoing message, needed to extend the max message size cap.
+pub const MAX_ENVELOPE_BYTES: usize = 1024;
+
 /// A client's message to the node.
 #[derive(Debug, Serialize, DeserializeTagFirst, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]

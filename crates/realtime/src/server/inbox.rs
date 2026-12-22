@@ -26,7 +26,7 @@ impl Inbox {
     /// The next WebSocket message to send, FIFO:
     /// the next queued message, together with whichever queued after it are already waiting.
     /// A lone message is sent as it is, a JSON object;
-    /// several share a JSON array that never exceeds the message limit.
+    /// several share a JSON array that never exceeds `max_message_bytes`.
     ///
     /// Cancel-safe:
     /// the one wait is for the first message,
