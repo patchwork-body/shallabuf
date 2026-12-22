@@ -245,7 +245,7 @@ impl Registry {
 
         self.task_tracker.spawn({
             let channels = Arc::clone(&self.channels);
-            let max_message_bytes = self.config.server.max_message_bytes();
+            let max_message_bytes = self.config.server.max_outgoing_message_bytes();
             let app_id = app_id.to_owned();
             let channel_id = channel_id.to_owned();
 
@@ -271,9 +271,9 @@ impl Registry {
                                 }
                             };
 
-                            // no connection could take it: an outbox refuses a message over the limit
+                            // no connection could take it: an outbox refuses a message over the outgoing cap
                             if text.len() > max_message_bytes {
-                                warn!(%subject, size = text.len(), max = max_message_bytes, "NATS update is over the message limit");
+                                warn!(%subject, size = text.len(), max = max_message_bytes, "NATS update is over the outgoing message cap");
                                 continue;
                             }
 

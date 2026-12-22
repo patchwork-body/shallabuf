@@ -25,8 +25,8 @@ The forces:
   e.g. several tabs or devices.
 - **Clients can't be trusted:**
   none may write another's state or reach another app's channels.
-- **Messages are bounded** in size ([0002](0002-bounded-uncompressed-websocket-traffic.md))
-  and rate ([0003](0003-throttled-message-rate.md)), snapshots included.
+- **Messages are bounded** in size ([0002](0002-bounded-uncompressed-websocket-traffic.md)), snapshots included,
+  and the messages a client sends are bounded in rate ([0003](0003-throttled-message-rate.md)).
 
 ## Decision
 
@@ -36,17 +36,16 @@ The forces:
    There's no separate step to create or delete an ephemeral channel.
    A channel name is UTF-8, isn't empty, is at most 256 bytes long, and is unique within its app.
    Names are compared byte for byte: case, whitespace and Unicode normalization all count.
-   The name appears only in `join` and its reply:
-   `joined` gives the channel's id in `as`, derived from the app and the name,
+   The original channel name (defined by client) appears only in `join` and its reply:
+   `joined` gives the channel's id in `as`, derived from its name,
    and every other message about the channel carries that id.
-   A connection only ever reaches the channels of the app its token was issued for.
 
 2. **Each connection has one presence per channel.**
-   A presence is the connection's own state in the channel, a JSON object,
-   e.g. its user's cursor or selection.
-   Its serialized size has a ceiling, so a single presence always fits in one message
-   ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
-   Only the connection that owns a presence can change it.
+   A presence is the connection's own state in the channel, a JSON object.
+   Its serialized size has a ceiling,
+   and a single presence always fits in one message ([0002](0002-bounded-uncompressed-websocket-traffic.md)),
+   the node refuses to start otherwise.
+   Only the connection that owns a presence can change it, (one writer many readers).
    The realtime service doesn't read or validate what's inside.
 
 3. **A channel has a capacity.**
@@ -55,9 +54,8 @@ The forces:
      Every listener receives every change, so it bounds the channel's fan-out.
    - A *state cap* on the size of all its presences together.
      Every new listener receives all of them, so it bounds the total snapshot size.
-   - A *leeway* above the *state cap* for presences that grow.
-     A presence that already exists can still grow a little once the channel is full,
-     instead of being refused outright; growing much more is refused.
+   - A *leeway* above the *state cap*, as headroom for presences that already exist.
+     Once the channel is full, they can still grow until the channel reaches the state cap plus the leeway.
 
    How each request is checked:
    - A `join` is refused with `join_refused`, code `limit_exceeded`,
@@ -68,7 +66,7 @@ The forces:
      when the channel has reached the state cap plus the leeway.
    - A write that keeps a presence's size or shrinks it is never refused for capacity.
 
-   Both totals are estimates, so a channel may briefly go past them.
+   A channel may briefly go past its caps.
    All ceilings are set in the node's configuration.
 
 4. **Each connection has an id.**
@@ -92,9 +90,17 @@ The forces:
    joining alone shows nothing to the other members.
 
    Every message that modifies a presence carries the epoch,
-   which starts at 0 when the connection joins.
-   A refused write moves the epoch on by one,
-   and the node silently ignores any write from another epoch.
+   which starts at 0 when the connection joins the channel
+   and lasts as long as the connection stays in it:
+   a `join` to a channel the connection is already in keeps it (rule 10).
+   Only the node moves the epoch on, by one with every refused write,
+   and the client adopts it from the refusal,
+   so the client's epoch is never ahead of the node's.
+   The node silently ignores a write from an earlier epoch:
+   the client sent it before hearing of the refusal,
+   which is already on its way and either arrives or ends the connection
+   ([0002](0002-bounded-uncompressed-websocket-traffic.md), rule 4).
+   A write from a later epoch breaks the protocol (rule 11).
    The client adopts the epoch and the value the refusal carries (rule 11),
    and drops the writes it sent in between, as the node does.
 
@@ -129,15 +135,12 @@ The forces:
    - In `joined` and `join_refused`, `channel` is the name from the `join`,
      and `as` in `joined` is the channel's id.
      In every other message with a `channel`, it's the id.
-   - A reply can be larger than its request,
-     since `joined` adds the id,
-     `join_refused` sends the name back, however long,
-     and `presence_refused` carries the presence,
-     so a client accepts messages larger than the node's incoming message limit
-     ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
    - `from` is `{ userId, connId }`.
    - A `presence_arrived` replaces whatever the client holds for `from`,
      so the same one received twice changes nothing.
+   - A server message can be larger than the client message it answers or forwards,
+     e.g. `join_refused` sends back the name from the `join`,
+     and `presence_patched` adds `from` to the patch.
    - On `join`, the server sends `joined`,
      then one `presence_arrived` for every presence already in the channel.
      Nothing about a channel comes before its `joined`.
@@ -145,14 +148,7 @@ The forces:
      `presence_arrived`, `presence_patched` or `presence_departed`
      whenever another connection's presence in the channel appears, changes or goes away.
      A presence that was there before the `join` arrives the same way as one that appears later.
-   - Several messages can share one WebSocket message, as a JSON array, in the order they're read.
-     The server sends this way whatever is already waiting to go out to a connection,
-     such as `joined` and the presences after it.
-     Such a message is never larger than the node's incoming message limit
-     ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
      A lone message is sent as a JSON object.
-     A reply to `auth` is always sent alone, as a JSON object:
-     a client waiting for one reads no array.
    - On `leave`, the server removes the connection's presence,
      stops accepting or sending anything for the channel on that connection,
      and then sends `left`.
@@ -180,9 +176,9 @@ The forces:
    So an app can't tell whether A or B changed first.
 
 10. **Edge cases.**
-    - A `presence_patch` to an empty presence acts as a `presence_set`.
+    - A `presence_patch` from a connection with no presence in the channel yet acts as a `presence_set`.
     - A `join` to a channel the connection is already in is answered with `joined`,
-      without sending the snapshot again.
+      without sending the snapshot again or resetting the epoch.
     - A `leave` from a channel the connection isn't in is answered with `left`.
     - Every `join` gets exactly one reply, `joined` or `join_refused`,
       every `leave` gets `left`,
@@ -195,7 +191,7 @@ The forces:
 
     | Reply              | Refuses                                       | Code                    | When                                                                               |
     |--------------------|-----------------------------------------------|-------------------------|------------------------------------------------------------------------------------|
-    | `join_refused`     | a `join`                                      | `invalid_channel_name`  | the name is empty                                                                  |
+    | `join_refused`     | a `join`                                      | `invalid_channel_name`  | the name is empty (rule 1)                                                         |
     | `join_refused`     | a `join`                                      | `channel_name_too_long` | the name is over 256 bytes (rule 1)                                                |
     | `join_refused`     | a `join`                                      | `limit_exceeded`        | the channel has reached the listener cap (rule 3)                                  |
     | `presence_refused` | a member's `presence_set` or `presence_patch` | `limit_exceeded`        | a ceiling would be passed: the presence's own, or the channel's state cap (rule 3) |
@@ -205,7 +201,9 @@ The forces:
 
     A message the protocol doesn't define closes the connection with code `1003`,
     and so does a `payload` that isn't a JSON object,
-    or a `channel` after `join` that isn't 22 characters of base64url, the shape of every id.
+    a `channel` after `join` that isn't 22 characters of base64url, the shape of every id,
+    or a write from an epoch later than the node's (rule 5).
+    Every one of them is a bug a client catches before sending.
 
 ## Alternatives considered
 
@@ -264,7 +262,6 @@ The forces:
 
 - **One `error` message for every refusal.**
   Rejected: its fields would depend on which request it refuses,
-  since a refused `join` names no channel and a refused write carries an epoch and a value,
   so most of its fields would be optional,
   and a client would tell refusals apart by which fields are there.
   A reply per request makes every field required, and lets a typed client narrow on `type`.
@@ -282,6 +279,23 @@ The forces:
 - **`presence_refused` carrying the node's value, without an epoch.**
   Rejected: the writes the client sent after the refused one may already be applied when the refusal arrives,
   so the value it adopts would miss them, and the two would stay apart.
+
+- **Answering every write from an earlier epoch with another refusal.**
+  Rejected: the first refusal is already on its way,
+  and either arrives or ends the connection,
+  so every repeat would only add a message, carrying a full presence,
+  for each write the client sent in about one round trip.
+
+- **Closing the connection on an empty or too long channel name.**
+  Both are bugs a client catches before sending, like a malformed id.
+  Rejected: the connection's other channels would go down with it,
+  while a refusal costs one reply that always fits (rule 6).
+
+- **One message limit for both directions.**
+  Rejected: a reply carries what its request did and more,
+  e.g. `join_refused` sends back a name as long as the `join` could hold,
+  so either some requests would have no reply that fits,
+  or every field a client fills would need a tighter limit of its own.
 
 - **Numbering every write, and naming the refused one in its refusal.**
   The client would apply its later writes again on top of the value the refusal carries.
@@ -303,12 +317,11 @@ The forces:
   and the others see the old one depart and a new one arrive.
   The user id stays the same, so apps can still tell it's the same user.
 
-- **Snapshots are split and paced.**
-  A channel's snapshot can be as large as the state cap plus the leeway,
-  so its `presence_arrived` messages are batched into WebSocket messages within the message limit,
-  each sent only once the previous one has gone out.
-  A slow reader then takes longer to catch up instead of being cut off
-  for a backlog it didn't cause ([0002](0002-bounded-uncompressed-websocket-traffic.md)).
+- **Snapshots are split into several messages.**
+  A channel's snapshot can be about as large as the state cap plus the leeway, and briefly larger,
+  so it goes out as one `presence_arrived` per presence, each within the size a client accepts (rule 6).
+  A reader too slow to take them all within the send timeout is disconnected
+  like any other slow reader ([0002](0002-bounded-uncompressed-websocket-traffic.md), rule 4).
 
 - **A connection can join and still be refused room for its presence.**
   Listeners and state are capped separately,
@@ -324,7 +337,8 @@ The forces:
 
 - **Writes sent right after a refused one are lost.**
   The node ignores every write the client sent before it heard of the refusal, about one round trip of them.
-  They were written on top of a value the node never accepted;
+  They were written on top of a value the node never accepted,
+  so applying them could leave the client and the node holding different presences.
 
 - **Intermediate presences can be skipped.**
   Every change replaces or merges into a presence,

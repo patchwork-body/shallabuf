@@ -160,6 +160,13 @@ impl ServerConfig {
         self.max_message_bytes.get()
     }
 
+    /// Largest message the node sends: `max_message_bytes` plus [`protocol::MAX_ENVELOPE_BYTES`].
+    pub const fn max_outgoing_message_bytes(&self) -> usize {
+        self.max_message_bytes
+            .get()
+            .saturating_add(protocol::MAX_ENVELOPE_BYTES)
+    }
+
     pub const fn max_connections(&self) -> usize {
         self.max_connections.get()
     }
@@ -321,6 +328,16 @@ mod tests {
 
         assert_eq!(config.max_frame_bytes(), 32 * 1024);
         assert_eq!(config.max_message_bytes(), 64 * 1024);
+    }
+
+    #[test]
+    fn outgoing_cap_is_message_limit_plus_envelope() {
+        let config = create_config(&[("SERVER_MAX_MESSAGE_KIB", "64")]).unwrap();
+
+        assert_eq!(
+            config.max_outgoing_message_bytes(),
+            64 * 1024 + protocol::MAX_ENVELOPE_BYTES
+        );
     }
 
     #[test]
