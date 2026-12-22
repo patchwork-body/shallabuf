@@ -1,5 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
-use realtime::server::protocol::{IncomingMessage, OutgoingMessage};
+use protocol::{ClientMessage, ServerMessage};
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use std::{collections::VecDeque, time::Duration};
@@ -32,7 +32,7 @@ impl TestClient {
     /// Joins the channel `name`, waits for `joined`, and returns the channel's id.
     /// The channel's presences, if any, follow it unread.
     pub(crate) async fn join(&mut self, name: &str) -> String {
-        self.send(to_message(&IncomingMessage::Join {
+        self.send(to_message(&ClientMessage::Join {
             channel: name.to_owned(),
         }))
         .await;
@@ -47,9 +47,9 @@ impl TestClient {
 
         assert_eq!(
             reply,
-            to_message(&OutgoingMessage::Joined {
+            to_message(&ServerMessage::Joined {
                 channel: name.to_owned(),
-                _as: id.clone(),
+                id: id.clone(),
             })
         );
 
@@ -78,14 +78,14 @@ impl TestClient {
 
     /// Leaves `channel`, and waits for `left`.
     pub(crate) async fn leave(&mut self, channel: &str) {
-        self.send(to_message(&IncomingMessage::Leave {
+        self.send(to_message(&ClientMessage::Leave {
             channel: channel.to_owned(),
         }))
         .await;
 
         assert_eq!(
             self.next().await,
-            to_message(&OutgoingMessage::Left {
+            to_message(&ServerMessage::Left {
                 channel: channel.to_owned(),
             })
         );
@@ -99,9 +99,10 @@ impl TestClient {
             "a presence is a JSON object, got {payload}"
         );
 
-        self.send(to_message(&IncomingMessage::PresenceSet {
+        self.send(to_message(&ClientMessage::PresenceSet {
             channel: channel.to_owned(),
             payload: serde_json::value::to_raw_value(&payload).unwrap(),
+            epoch: 0,
         }))
         .await;
     }
@@ -114,9 +115,10 @@ impl TestClient {
             "a patch is a JSON object, got {payload}"
         );
 
-        self.send(to_message(&IncomingMessage::PresencePatch {
+        self.send(to_message(&ClientMessage::PresencePatch {
             channel: channel.to_owned(),
             payload: serde_json::value::to_raw_value(&payload).unwrap(),
+            epoch: 0,
         }))
         .await;
     }
