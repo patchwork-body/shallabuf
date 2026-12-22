@@ -3,7 +3,7 @@ mod helpers;
 
 use futures_util::{SinkExt, StreamExt};
 use helpers::{TestClient, TestServer, assert_accepted, assert_rejected, to_message};
-use realtime::server::protocol::{ErrorCode, IncomingMessage, OutgoingMessage, PresenceOwner};
+use protocol::{ClientMessage, JoinRefusal, PresenceOwner, PresenceRefusal, ServerMessage};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::{
@@ -30,13 +30,32 @@ const CANVAS_SUBJECT: &str = "ch.app.T0nMGF0mGukMGIjoa3GBYQ";
 
 /// The longest channel name whose `joined` fits the default 64 KiB message limit.
 fn largest_joinable_channel() -> String {
-    let envelope = to_message(&OutgoingMessage::Joined {
+    let envelope = to_message(&ServerMessage::Joined {
         channel: String::new(),
-        _as: CANVAS_ID.to_owned(),
+        id: CANVAS_ID.to_owned(),
     })
     .len();
 
     "x".repeat(64 * 1024 - envelope)
+}
+
+/// Asserts `msg` is a `presence_refused` on `channel`, with `limit_exceeded` and `message`.
+/// Checks every field but `epoch` and `presence`.
+fn assert_presence_refused(msg: &Message, channel: &str, message: &str) {
+    let refused = msg
+        .to_text()
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .unwrap_or_else(|| panic!("expected `presence_refused`, got {msg:?}"));
+
+    assert_eq!(refused["type"], "presence_refused", "{msg:?}");
+    assert_eq!(refused["channel"], channel, "{msg:?}");
+    assert_eq!(
+        refused["code"],
+        serde_json::to_value(PresenceRefusal::LimitExceeded).unwrap(),
+        "{msg:?}"
+    );
+    assert_eq!(refused["message"], message, "{msg:?}");
 }
 
 /// Connects and authenticates.
@@ -75,16 +94,16 @@ async fn join_replies_with_the_channel_id() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
 
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
 
     assert_eq!(
         ws.next().await,
-        to_message(&OutgoingMessage::Joined {
+        to_message(&ServerMessage::Joined {
             channel: CANVAS.to_owned(),
-            _as: CANVAS_ID.to_owned()
+            id: CANVAS_ID.to_owned()
         })
     );
 }
@@ -98,7 +117,7 @@ async fn joining_a_new_channel_while_nats_is_away_fails_at_once() {
 
     server.remove_nats().await;
 
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await
@@ -292,7 +311,7 @@ async fn set_presence_message_sent_to_every_member_but_its_sender() {
 
     assert_eq!(
         arrived,
-        to_message(&OutgoingMessage::PresenceArrived {
+        to_message(&ServerMessage::PresenceArrived {
             channel: canvas,
             from: PresenceOwner {
                 user_id: "user".to_owned(),
@@ -430,8 +449,8 @@ async fn snapshot_larger_than_the_outbox_arrives_in_full() {
         let mut ws = client(&server).await;
         let canvas = ws.join(CANVAS).await;
         ws.presences_arrived(n).await;
-        // two of them pass the message limit: the snapshot takes more WebSocket messages than the outbox holds
-        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(600) }))
+        // two of them pass the outgoing cap: the snapshot takes more WebSocket messages than the outbox holds
+        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(900) }))
             .await;
         // answered only after the write before it: a connection handles one message at a time
         ws.leave(&format!("{:022}", 0)).await;
@@ -471,7 +490,7 @@ async fn updates_queued_before_a_reply_come_before_it() {
 
     // holds the node in reading the board's presences, while the canvas update waits in the outbox
     server.pause_redis(Duration::from_secs(1)).await;
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: "board:7".to_owned(),
     }))
     .await;
@@ -497,7 +516,7 @@ async fn updates_published_while_snapshot_is_read_follow_it() {
 
     // holds the node's read of the snapshot, with bob already in the channel
     server.pause_redis(Duration::from_secs(1)).await;
-    bob.send(to_message(&IncomingMessage::Join {
+    bob.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
@@ -506,9 +525,9 @@ async fn updates_published_while_snapshot_is_read_follow_it() {
 
     assert_eq!(
         bob.next().await,
-        to_message(&OutgoingMessage::Joined {
+        to_message(&ServerMessage::Joined {
             channel: CANVAS.to_owned(),
-            _as: canvas,
+            id: canvas,
         })
     );
     let arrived: serde_json::Value =
@@ -527,7 +546,7 @@ async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
 
     // holds the node's read of the snapshot, with the connection already in the channel
     server.pause_redis(Duration::from_secs(1)).await;
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
@@ -544,34 +563,41 @@ async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
 }
 
 #[tokio::test]
-async fn channel_name_too_long_for_joined_closes_connection() {
+async fn joined_for_join_at_message_limit_arrives() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
+    // a `join` of exactly the 64 KiB message limit: its `joined` is larger, within the outgoing cap
+    let envelope = to_message(&ClientMessage::Join {
+        channel: String::new(),
+    })
+    .len();
 
-    ws.send(to_message(&IncomingMessage::Join {
-        channel: format!("{}x", largest_joinable_channel()),
-    }))
-    .await;
+    ws.join(&"x".repeat(64 * 1024 - envelope)).await;
+}
 
-    match ws.next().await {
-        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Unsupported),
-        other => panic!("expected a close frame, got {other:?}"),
-    }
+/// Message limit 1 KiB, so the outgoing cap is 1 KiB plus the envelope.
+const ONE_KIB_MESSAGES: [(&str, &str); 2] = [
+    ("SERVER_MAX_FRAME_KIB", "1"),
+    ("SERVER_MAX_MESSAGE_KIB", "1"),
+];
+
+const ONE_KIB_OUTGOING_CAP: usize = 1024 + protocol::MAX_ENVELOPE_BYTES;
+
+/// A JSON object of exactly `len` bytes.
+fn update_of(len: usize) -> String {
+    let envelope = r#"{"padding":""}"#.len();
+
+    format!(r#"{{"padding":"{}"}}"#, "x".repeat(len - envelope))
 }
 
 #[tokio::test]
-async fn updates_over_message_limit_are_skipped() {
-    let server = TestServer::start_with(&[
-        ("SERVER_MAX_FRAME_KIB", "1"),
-        ("SERVER_MAX_MESSAGE_KIB", "1"),
-    ])
-    .await;
+async fn update_over_outgoing_cap_is_skipped() {
+    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
 
-    let padding = "x".repeat(1024);
     server
-        .publish(CANVAS_SUBJECT, &format!(r#"{{"padding":"{padding}"}}"#))
+        .publish(CANVAS_SUBJECT, &update_of(ONE_KIB_OUTGOING_CAP + 1))
         .await;
     server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
 
@@ -580,16 +606,24 @@ async fn updates_over_message_limit_are_skipped() {
 }
 
 #[tokio::test]
-#[ignore = "replies are sent one message per frame until batching returns"]
-async fn presences_are_batched_within_the_message_limit() {
-    const MEMBERS: usize = 6;
-    const LIMIT: usize = 1024;
+async fn update_at_outgoing_cap_arrives() {
+    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
 
-    let server = TestServer::start_with(&[
-        ("SERVER_MAX_FRAME_KIB", "1"),
-        ("SERVER_MAX_MESSAGE_KIB", "1"),
-    ])
-    .await;
+    // over the 1 KiB a client may send, as a reply carrying a full request is
+    let update = update_of(ONE_KIB_OUTGOING_CAP);
+    server.publish(CANVAS_SUBJECT, &update).await;
+
+    assert_eq!(ws.next().await, Message::text(update));
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn presences_are_batched_within_outgoing_cap() {
+    const MEMBERS: usize = 6;
+
+    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
     // open until the presences are read: closing a connection deletes its presence
     let mut members = Vec::new();
 
@@ -597,8 +631,8 @@ async fn presences_are_batched_within_the_message_limit() {
         let mut ws = client(&server).await;
         let canvas = ws.join(CANVAS).await;
         ws.presences_arrived(n).await;
-        // about a third of the limit once sent as a `presence_arrived`
-        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(200) }))
+        // about a third of the outgoing cap once sent as a `presence_arrived`
+        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(550) }))
             .await;
         // answered only after the write before it: a connection handles one message at a time
         ws.leave(&format!("{:022}", 0)).await;
@@ -606,7 +640,7 @@ async fn presences_are_batched_within_the_message_limit() {
     }
 
     let mut ws = client(&server).await;
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
@@ -618,7 +652,11 @@ async fn presences_are_batched_within_the_message_limit() {
         let frame = ws.next_frame().await;
         let text = frame.to_text().unwrap().to_owned();
 
-        assert!(text.len() <= LIMIT, "{} bytes: {text}", text.len());
+        assert!(
+            text.len() <= ONE_KIB_OUTGOING_CAP,
+            "{} bytes: {text}",
+            text.len()
+        );
 
         match serde_json::from_str::<serde_json::Value>(&text).unwrap() {
             serde_json::Value::Array(msgs) => {
@@ -628,8 +666,6 @@ async fn presences_are_batched_within_the_message_limit() {
             msg => received.push(msg),
         }
     }
-
-    drop(members);
 
     assert!(
         batches.iter().any(|&len| len > 1),
@@ -643,6 +679,9 @@ async fn presences_are_batched_within_the_message_limit() {
         "{received:?}"
     );
     ws.assert_nothing_more().await;
+
+    // closed only now: closing a member sends its `presence_departed` to every other member
+    drop(members);
 }
 
 #[tokio::test]
@@ -651,7 +690,7 @@ async fn joining_while_redis_is_away_drops_the_connection() {
     let mut ws = client(&server).await;
 
     server.redis.unwrap().remove().await;
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
@@ -735,7 +774,7 @@ async fn leaving_sends_presence_departed_to_other_members() {
 
     assert_eq!(
         bob.next().await,
-        to_message(&OutgoingMessage::PresenceDeparted {
+        to_message(&ServerMessage::PresenceDeparted {
             channel: canvas,
             from: PresenceOwner {
                 user_id: "user".to_owned(),
@@ -760,7 +799,7 @@ async fn closing_connection_sends_presence_departed_to_other_members() {
 
     assert_eq!(
         bob.next().await,
-        to_message(&OutgoingMessage::PresenceDeparted {
+        to_message(&ServerMessage::PresenceDeparted {
             channel: canvas,
             from: PresenceOwner {
                 user_id: "user".to_owned(),
@@ -847,7 +886,7 @@ async fn closing_connection_sends_presence_departed_in_every_channel() {
     let mut expected: Vec<_> = [canvas, board]
         .into_iter()
         .map(|channel| {
-            to_message(&OutgoingMessage::PresenceDeparted {
+            to_message(&ServerMessage::PresenceDeparted {
                 channel,
                 from: PresenceOwner {
                     user_id: "user".to_owned(),
@@ -872,10 +911,8 @@ async fn presence_set_in_a_channel_not_joined_is_refused() {
 
     assert_eq!(
         ws.next().await,
-        to_message(&OutgoingMessage::Error {
+        to_message(&ServerMessage::NotAMember {
             channel: CANVAS_ID.to_owned(),
-            code: ErrorCode::NotAMember,
-            message: "not a member of this channel".to_owned()
         })
     );
 }
@@ -887,7 +924,7 @@ async fn presence_set_with_a_payload_other_than_an_object_closes_the_connection(
     let canvas = ws.join(CANVAS).await;
 
     ws.send(Message::text(format!(
-        r#"{{"type":"presence_set","channel":"{canvas}","payload":[1,2]}}"#
+        r#"{{"type":"presence_set","channel":"{canvas}","payload":[1,2],"epoch":0}}"#
     )))
     .await;
 
@@ -901,8 +938,8 @@ async fn presence_set_with_a_payload_other_than_an_object_closes_the_connection(
 async fn channel_must_be_an_id_that_join_assigns() {
     for request in [
         format!(r#"{{"type":"leave","channel":"{CANVAS}"}}"#),
-        format!(r#"{{"type":"presence_set","channel":"{CANVAS}","payload":{{}}}}"#),
-        format!(r#"{{"type":"presence_patch","channel":"{CANVAS}","payload":{{}}}}"#),
+        format!(r#"{{"type":"presence_set","channel":"{CANVAS}","payload":{{}},"epoch":0}}"#),
+        format!(r#"{{"type":"presence_patch","channel":"{CANVAS}","payload":{{}},"epoch":0}}"#),
     ] {
         let server = TestServer::start().await;
         let mut ws = client(&server).await;
@@ -930,13 +967,10 @@ async fn presence_set_over_the_size_limit_is_refused() {
     let size = oversized.to_string().len();
     ws.set_presence(&canvas, oversized).await;
 
-    assert_eq!(
-        ws.next().await,
-        to_message(&OutgoingMessage::Error {
-            channel: canvas,
-            code: ErrorCode::LimitExceeded,
-            message: format!("presence is {size} bytes, over the limit of 1024"),
-        })
+    assert_presence_refused(
+        &ws.next().await,
+        &canvas,
+        &format!("presence is {size} bytes, over the limit of 1024"),
     );
 }
 
@@ -970,7 +1004,7 @@ async fn presence_patch_sent_as_written_to_every_member_but_its_sender() {
     // the patch itself, not the merged value
     assert_eq!(
         patched,
-        to_message(&OutgoingMessage::PresencePatched {
+        to_message(&ServerMessage::PresencePatched {
             channel: canvas,
             from: PresenceOwner {
                 user_id: "user".to_owned(),
@@ -1002,7 +1036,7 @@ async fn first_presence_patch_arrives_as_merged_value() {
     // members hold no value to merge it into: they get the whole presence, without its nulls
     assert_eq!(
         arrived,
-        to_message(&OutgoingMessage::PresenceArrived {
+        to_message(&ServerMessage::PresenceArrived {
             channel: canvas,
             from: PresenceOwner {
                 user_id: "user".to_owned(),
@@ -1067,10 +1101,8 @@ async fn presence_patch_in_channel_not_joined_is_refused() {
 
     assert_eq!(
         ws.next().await,
-        to_message(&OutgoingMessage::Error {
+        to_message(&ServerMessage::NotAMember {
             channel: CANVAS_ID.to_owned(),
-            code: ErrorCode::NotAMember,
-            message: "not a member of this channel".to_owned()
         })
     );
 }
@@ -1082,7 +1114,7 @@ async fn presence_patch_with_payload_other_than_object_closes_connection() {
     let canvas = ws.join(CANVAS).await;
 
     ws.send(Message::text(format!(
-        r#"{{"type":"presence_patch","channel":"{canvas}","payload":[1,2]}}"#
+        r#"{{"type":"presence_patch","channel":"{canvas}","payload":[1,2],"epoch":0}}"#
     )))
     .await;
 
@@ -1110,13 +1142,10 @@ async fn small_patch_growing_presence_over_size_limit_is_refused() {
     let size = json!({"padding": padding, "more": more}).to_string().len();
     alice.patch_presence(&canvas, json!({"more": more})).await;
 
-    assert_eq!(
-        alice.next().await,
-        to_message(&OutgoingMessage::Error {
-            channel: canvas.clone(),
-            code: ErrorCode::LimitExceeded,
-            message: format!("presence is {size} bytes, over the limit of 1024"),
-        })
+    assert_presence_refused(
+        &alice.next().await,
+        &canvas,
+        &format!("presence is {size} bytes, over the limit of 1024"),
     );
 
     // the presence keeps its previous value, here and for every member
@@ -1140,16 +1169,16 @@ async fn join_with_an_empty_name_is_refused() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
 
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: String::new(),
     }))
     .await;
 
     assert_eq!(
         ws.next().await,
-        to_message(&OutgoingMessage::Error {
+        to_message(&ServerMessage::JoinRefused {
             channel: String::new(),
-            code: ErrorCode::InvalidChannelName,
+            code: JoinRefusal::InvalidChannelName,
             message: "channel name is empty".to_owned()
         })
     );
@@ -1160,7 +1189,7 @@ async fn join_before_authenticating_closes_with_policy_violation() {
     let server = TestServer::start().await;
     let mut ws = TestClient::new(server.connect().await.unwrap());
 
-    ws.send(to_message(&IncomingMessage::Join {
+    ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
     .await;
@@ -1275,7 +1304,7 @@ async fn non_reading_client_does_not_block_shutdown() {
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
     // a `join` answered by a `joined` at the 64 KiB message limit
-    let request = to_message(&IncomingMessage::Join {
+    let request = to_message(&ClientMessage::Join {
         channel: largest_joinable_channel(),
     });
     let mut stalled = false;
@@ -1317,7 +1346,7 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
     // a `join` answered by a `joined` at the 64 KiB message limit
-    let request = to_message(&IncomingMessage::Join {
+    let request = to_message(&ClientMessage::Join {
         channel: largest_joinable_channel(),
     });
     let mut stuck = false;
@@ -1361,7 +1390,7 @@ async fn new_connections_are_refused_while_draining() {
 
     let (mut tx, _rx) = ws.split();
     // a `join` answered by a `joined` at the 64 KiB message limit
-    let request = to_message(&IncomingMessage::Join {
+    let request = to_message(&ClientMessage::Join {
         channel: largest_joinable_channel(),
     });
     let mut stuck = false;
@@ -1432,7 +1461,7 @@ async fn message_at_the_limits_is_answered() {
     // a `presence_set` to a channel not joined, padded to exactly the 2 KiB message limit
     let presence_set = |padding: String| {
         Message::text(format!(
-            r#"{{"type":"presence_set","channel":"{CANVAS_ID}","payload":{{"padding":"{padding}"}}}}"#
+            r#"{{"type":"presence_set","channel":"{CANVAS_ID}","payload":{{"padding":"{padding}"}},"epoch":0}}"#
         ))
     };
     let padding = "x".repeat(2048 - presence_set(String::new()).len());
@@ -1462,10 +1491,8 @@ async fn message_at_the_limits_is_answered() {
 
     assert_eq!(
         msg,
-        to_message(&OutgoingMessage::Error {
+        to_message(&ServerMessage::NotAMember {
             channel: CANVAS_ID.to_owned(),
-            code: ErrorCode::NotAMember,
-            message: "not a member of this channel".to_owned(),
         })
     );
 }
@@ -1628,7 +1655,7 @@ async fn client_answering_pings_stays_connected() {
     );
 
     // connection isn't closed bc ping/pong kept it alive
-    ws.send(to_message(&IncomingMessage::Leave {
+    ws.send(to_message(&ClientMessage::Leave {
         channel: CANVAS_ID.to_owned(),
     }))
     .await
@@ -1647,7 +1674,7 @@ async fn client_answering_pings_stays_connected() {
 
     assert_eq!(
         msg,
-        to_message(&OutgoingMessage::Left {
+        to_message(&ServerMessage::Left {
             channel: CANVAS_ID.to_owned()
         })
     );
@@ -1720,12 +1747,12 @@ async fn shutdown_reaches_a_throttled_client() {
     let mut ws = server.connect().await.unwrap();
     server.authenticate(&mut ws).await;
 
-    ws.send(to_message(&IncomingMessage::Leave {
+    ws.send(to_message(&ClientMessage::Leave {
         channel: format!("{:022}", 1),
     }))
     .await
     .unwrap();
-    ws.send(to_message(&IncomingMessage::Leave {
+    ws.send(to_message(&ClientMessage::Leave {
         channel: format!("{:022}", 2),
     }))
     .await
@@ -1733,7 +1760,7 @@ async fn shutdown_reaches_a_throttled_client() {
     let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(
         msg,
-        to_message(&OutgoingMessage::Left {
+        to_message(&ServerMessage::Left {
             channel: format!("{:022}", 1)
         })
     );
@@ -1766,24 +1793,21 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
     let burst = server.config.server.max_message_burst();
     let token_interval = server.config.server.message_token_interval();
     let extra = 10;
-    let mut ws = server.connect().await.unwrap();
-    server.authenticate(&mut ws).await;
+    let mut ws = client(&server).await;
 
     let started = Instant::now();
     for i in 0..burst + extra {
-        ws.send(to_message(&IncomingMessage::Leave {
+        ws.send(to_message(&ClientMessage::Leave {
             channel: format!("{i:022}"),
         }))
-        .await
-        .unwrap();
+        .await;
     }
 
     // every message is answered, in order: nothing dropped, nothing closed
     for i in 0..burst + extra {
-        let msg = timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap();
         assert_eq!(
-            msg,
-            to_message(&OutgoingMessage::Left {
+            ws.next().await,
+            to_message(&ServerMessage::Left {
                 channel: format!("{i:022}")
             })
         );
@@ -1796,6 +1820,147 @@ async fn burst_above_the_limit_arrives_in_full_but_later() {
         elapsed >= throttled_for,
         "all answered after {elapsed:?}, expected at least {throttled_for:?} of throttling"
     );
+}
+
+/// A `leave` of the channel `{n:022}`, an id no connection is in: answered with `left` alone.
+fn leave(n: u32) -> ClientMessage {
+    ClientMessage::Leave {
+        channel: format!("{n:022}"),
+    }
+}
+
+fn left(n: u32) -> Message {
+    to_message(&ServerMessage::Left {
+        channel: format!("{n:022}"),
+    })
+}
+
+/// `msgs` as one WebSocket message: a JSON array.
+fn batch(msgs: &[ClientMessage]) -> Message {
+    Message::text(serde_json::to_string(msgs).unwrap())
+}
+
+#[tokio::test]
+async fn client_batch_is_handled_in_order() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    ws.send(batch(&[leave(0), leave(1), leave(2)])).await;
+
+    for n in 0..3 {
+        assert_eq!(ws.next().await, left(n));
+    }
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn client_batch_of_one_is_handled_as_its_message() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    ws.send(batch(&[ClientMessage::Join {
+        channel: CANVAS.to_owned(),
+    }]))
+    .await;
+
+    assert_eq!(
+        ws.next().await,
+        to_message(&ServerMessage::Joined {
+            channel: CANVAS.to_owned(),
+            id: CANVAS_ID.to_owned(),
+        })
+    );
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn invalid_client_batch_closes_connection_before_handling_any_of_it() {
+    let valid = serde_json::to_string(&leave(0)).unwrap();
+
+    for text in [
+        "[]".to_owned(),
+        format!(r#"[{valid},{{"type":"echo"}}]"#),
+        format!("[{valid},[{valid}]]"),
+        format!("[{valid},42]"),
+    ] {
+        let server = TestServer::start().await;
+        let mut ws = client(&server).await;
+
+        ws.send(Message::text(text.as_str())).await;
+
+        // no `left` before the close: the valid `leave` isn't handled either
+        match ws.next().await {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Unsupported, "{text}");
+            }
+            other => panic!("{text}: expected a close frame, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_message_in_client_batch_costs_token() {
+    let server = TestServer::start_with(&[
+        ("SERVER_MAX_MESSAGE_BURST", "3"),
+        ("SERVER_MAX_MESSAGES_PER_SEC", "20"),
+    ])
+    .await;
+
+    let burst = server.config.server.max_message_burst();
+    let token_interval = server.config.server.message_token_interval();
+    let extra = 10;
+    let mut ws = client(&server).await;
+
+    let started = Instant::now();
+    ws.send(batch(&(0..burst + extra).map(leave).collect::<Vec<_>>()))
+        .await;
+
+    for n in 0..burst + extra {
+        assert_eq!(ws.next().await, left(n));
+    }
+
+    // one WebSocket message, yet each `leave` past the burst waits for its own token
+    let elapsed = started.elapsed();
+    let throttled_for = token_interval * extra;
+    assert!(
+        elapsed >= throttled_for,
+        "all answered after {elapsed:?}, expected at least {throttled_for:?} of throttling"
+    );
+}
+
+#[tokio::test]
+async fn client_batch_over_message_limit_is_closed_as_too_big() {
+    let server = TestServer::start_with(&SMALL_LIMITS).await;
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    // each `leave` is about 50 bytes; together they pass the 2 KiB message limit
+    let Message::Text(text) = batch(&(0..60).map(leave).collect::<Vec<_>>()) else {
+        unreachable!("a batch is a text message");
+    };
+    let frames: Vec<_> = text.as_bytes().chunks(1024).collect();
+
+    // every frame fits the 1 KiB frame limit
+    for (i, frame) in frames.iter().enumerate() {
+        let opcode = if i == 0 {
+            OpCode::Data(Data::Text)
+        } else {
+            OpCode::Data(Data::Continue)
+        };
+
+        ws.send(Message::Frame(Frame::message(
+            frame.to_vec(),
+            opcode,
+            i == frames.len() - 1,
+        )))
+        .await
+        .unwrap();
+    }
+
+    match timeout(LIMIT, ws.next()).await.unwrap().unwrap().unwrap() {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Size),
+        other => panic!("expected close frame, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1820,7 +1985,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
 
     let started = Instant::now();
     for i in 0..messages {
-        ws.send(to_message(&IncomingMessage::Leave {
+        ws.send(to_message(&ClientMessage::Leave {
             channel: format!("{i:022}"),
         }))
         .await
@@ -1836,7 +2001,7 @@ async fn throttled_client_outlasting_the_peer_timeout_stays_connected() {
                 msg => {
                     assert_eq!(
                         msg,
-                        to_message(&OutgoingMessage::Left {
+                        to_message(&ServerMessage::Left {
                             channel: format!("{answers:022}")
                         })
                     );

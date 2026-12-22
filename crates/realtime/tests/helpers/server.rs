@@ -3,14 +3,12 @@ use anyhow::{Context, Error};
 use async_nats::connection::State;
 use futures_util::{SinkExt, StreamExt};
 use jose::{claims::Claims, signing::SigningKey};
+use protocol::{ClientMessage, ServerMessage};
 use realtime::{
     auth::jwks,
     config::Config,
     nats,
-    server::{
-        Bus, RedisStorage, Registry, WsServer,
-        protocol::{IncomingMessage, OutgoingMessage},
-    },
+    server::{Bus, RedisStorage, Registry, WsServer},
 };
 use serde_json::Value;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -196,7 +194,7 @@ impl TestServer {
 
     /// Sends `auth` with a token the node accepts, and waits for `auth_success`.
     pub(crate) async fn authenticate(&self, ws: &mut Client) {
-        ws.send(to_message(&IncomingMessage::Auth {
+        ws.send(to_message(&ClientMessage::Auth {
             token: self.token(),
         }))
         .await
@@ -204,7 +202,7 @@ impl TestServer {
 
         assert_eq!(
             next_reply(ws).await,
-            to_message(&OutgoingMessage::AuthSuccess)
+            to_message(&ServerMessage::AuthSuccess)
         );
     }
 
