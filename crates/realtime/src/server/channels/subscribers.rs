@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{cmp::Ordering, collections::HashMap, time::Duration};
 
 use anyhow::{Context, anyhow};
 use serde_json::{Map, Value, value::RawValue};
@@ -9,49 +9,80 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tracing::debug;
 
-use super::ChannelAddress;
+use super::{ChannelAddress, registry::WritePresenceError};
 use crate::server::{
     connection::ConnId,
     outbox::{Outbox, SendError},
 };
 
-/// A connection's own state in a channel.
-/// The default, at version 0, holds `null`: no value yet.
+/// A connection's own state in a channel, from its `join` until it leaves.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Presence {
+    /// Refused writes so far.
+    pub(super) epoch: u32,
+
+    /// Applied writes so far.
     pub(super) version: u64,
-    pub(super) payload: Box<RawValue>,
+
+    /// A JSON object, serialized; `None` until the first applied write.
+    pub(super) value: Option<Box<RawValue>>,
 }
 
 impl Presence {
     /// Replaces the value with `value`, a JSON object, and increments the version.
     pub(super) fn set(&mut self, value: Box<RawValue>) {
         self.version += 1;
-        self.payload = value;
+        self.value = Some(value);
     }
 
-    /// The presence with `patch` merged into its value
-    /// ([RFC 7396](https://www.rfc-editor.org/info/rfc7396/)), one version later.
-    /// As in the RFC, a value other than an object, such as the default's `null`,
+    /// The value with `patch` merged into it ([RFC 7396](https://www.rfc-editor.org/info/rfc7396/)),
+    /// serialized, leaving the presence as it is.
+    /// As in the RFC, a missing value, or one other than an object,
     /// takes the patch as an empty object would.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - the value doesn't parse, or the merged value doesn't serialize.
-    pub(super) fn patch(&self, patch: &Map<String, Value>) -> anyhow::Result<Self> {
-        let mut value =
-            match serde_json::from_str(self.payload.get()).context("parsing the presence")? {
-                Value::Object(value) => value,
-                _ => Map::new(),
-            };
+    pub(super) fn merged(&self, patch: &Map<String, Value>) -> anyhow::Result<Box<RawValue>> {
+        let mut value = match &self.value {
+            Some(value) => {
+                match serde_json::from_str(value.get()).context("parsing the presence")? {
+                    Value::Object(value) => value,
+                    _ => Map::new(),
+                }
+            }
+            None => Map::new(),
+        };
 
         Self::merge(&mut value, patch);
 
-        Ok(Self {
-            version: self.version + 1,
-            payload: serde_json::value::to_raw_value(&value).context("serializing the presence")?,
-        })
+        serde_json::value::to_raw_value(&value).context("serializing the presence")
+    }
+
+    /// Whether a write from `epoch` is stale: from an epoch before the presence's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `epoch` is ahead of the presence's.
+    pub(super) fn is_stale(&self, epoch: u32) -> Result<bool, WritePresenceError> {
+        match epoch.cmp(&self.epoch) {
+            Ordering::Less => Ok(true),
+            Ordering::Equal => Ok(false),
+            Ordering::Greater => Err(WritePresenceError::FutureEpoch {
+                epoch,
+                current: self.epoch,
+            }),
+        }
+    }
+
+    /// Moves the epoch on for a refused write, and returns the new one:
+    /// writes the client sent before hearing of the refusal become stale.
+    /// `None` once the epoch can't count any further.
+    pub(super) fn next_epoch(&mut self) -> Option<u32> {
+        self.epoch = self.epoch.checked_add(1)?;
+
+        Some(self.epoch)
     }
 
     fn merge(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
@@ -84,7 +115,7 @@ impl Presence {
 #[derive(Debug)]
 pub(super) struct Subscriber {
     pub(super) outbox: Outbox,
-    pub(super) presence: Option<Presence>,
+    pub(super) presence: Presence,
     pub(super) delivery: Delivery,
 }
 
@@ -217,7 +248,7 @@ mod tests {
     use serde_json::{Value, json, value::RawValue};
     use tokio::time::error::Elapsed;
 
-    use super::{Delivery, Presence, Subscriber, Subscribers};
+    use super::{Delivery, Presence, Subscriber, Subscribers, WritePresenceError};
     use crate::server::{
         channels::ChannelAddress,
         connection::ConnId,
@@ -233,7 +264,7 @@ mod tests {
         let conn_id = ConnId::new();
         let subscriber = Subscriber {
             outbox,
-            presence: None,
+            presence: Presence::default(),
             delivery: Delivery::Holding(held.iter().map(|&text| text.into()).collect()),
         };
 
@@ -291,7 +322,7 @@ mod tests {
                 other,
                 Subscriber {
                     outbox: other_outbox,
-                    presence: None,
+                    presence: Presence::default(),
                     delivery: Delivery::Live,
                 },
             );
@@ -439,11 +470,12 @@ mod tests {
 
             let presence = Presence {
                 version: 1,
-                payload: serde_json::value::to_raw_value(&target).unwrap(),
+                value: Some(serde_json::value::to_raw_value(&target).unwrap()),
+                ..Presence::default()
             };
 
             assert_eq!(
-                value_of(&presence.patch(&patch).unwrap()),
+                value_of(&presence.merged(&patch).unwrap()),
                 expected,
                 "patch {patch:?}"
             );
@@ -460,7 +492,7 @@ mod tests {
         set.set(raw(r#"{"a":1,"b":2}"#));
 
         assert_eq!(
-            value_of(&set.patch(&patch).unwrap()),
+            value_of(&set.merged(&patch).unwrap()),
             json!({"b": 2, "c": 3})
         );
     }
@@ -470,18 +502,84 @@ mod tests {
         let mut set = Presence::default();
         set.set(raw(r#"{"b": 2, "a": 1}"#));
 
-        assert_eq!(set.payload.get(), r#"{"b": 2, "a": 1}"#);
+        assert_eq!(
+            set.value.as_deref().map(RawValue::get),
+            Some(r#"{"b": 2, "a": 1}"#)
+        );
     }
 
     #[test]
-    fn patch_and_set_increment_version() {
-        let Value::Object(value) = json!({"a": 1}) else {
-            unreachable!("the value is an object");
+    fn refusal_moves_epoch_on_and_keeps_value() {
+        let mut presence = Presence::default();
+        presence.set(raw(r#"{"a":1}"#));
+
+        assert_eq!(presence.next_epoch(), Some(1));
+        assert_eq!(presence.next_epoch(), Some(2));
+        assert_eq!(
+            presence.value.as_deref().map(RawValue::get),
+            Some(r#"{"a":1}"#)
+        );
+        assert_eq!(presence.version, 1);
+    }
+
+    #[test]
+    fn refusal_before_first_write_leaves_no_value() {
+        let mut presence = Presence::default();
+
+        assert_eq!(presence.next_epoch(), Some(1));
+        assert!(presence.value.is_none());
+    }
+
+    #[test]
+    fn write_is_stale_before_presence_epoch_and_refused_after_it() {
+        let mut presence = Presence::default();
+        presence.next_epoch();
+
+        assert!(presence.is_stale(0).unwrap());
+        assert!(!presence.is_stale(1).unwrap());
+        assert!(matches!(
+            presence.is_stale(2),
+            Err(WritePresenceError::FutureEpoch {
+                epoch: 2,
+                current: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn epoch_stops_at_its_last_value() {
+        let mut presence = Presence {
+            epoch: u32::MAX,
+            ..Presence::default()
         };
 
-        let mut presence = Presence::default().patch(&value).unwrap();
-        let first = presence.version;
+        assert_eq!(presence.next_epoch(), None);
+        assert_eq!(presence.epoch, u32::MAX);
+    }
+
+    #[test]
+    fn merging_leaves_presence_as_it_is() {
+        let Value::Object(patch) = json!({"b": 2}) else {
+            unreachable!("the patch is an object");
+        };
+
+        let mut presence = Presence::default();
         presence.set(raw(r#"{"a":1}"#));
+        presence.merged(&patch).unwrap();
+
+        assert_eq!(
+            presence.value.as_deref().map(RawValue::get),
+            Some(r#"{"a":1}"#)
+        );
+        assert_eq!(presence.version, 1);
+    }
+
+    #[test]
+    fn set_increments_version() {
+        let mut presence = Presence::default();
+        presence.set(raw(r#"{"a":1}"#));
+        let first = presence.version;
+        presence.set(raw(r#"{"a":2}"#));
 
         assert_eq!((first, presence.version), (1, 2));
     }
@@ -493,7 +591,7 @@ mod tests {
         };
 
         assert_eq!(
-            value_of(&Presence::default().patch(&patch).unwrap()),
+            value_of(&Presence::default().merged(&patch).unwrap()),
             json!({"a": {"c": 1}})
         );
     }
@@ -502,8 +600,8 @@ mod tests {
         RawValue::from_string(text.to_owned()).unwrap()
     }
 
-    /// The presence's value, parsed.
-    fn value_of(presence: &Presence) -> Value {
-        serde_json::from_str(presence.payload.get()).unwrap()
+    /// A serialized value, parsed.
+    fn value_of(value: &RawValue) -> Value {
+        serde_json::from_str(value.get()).unwrap()
     }
 }

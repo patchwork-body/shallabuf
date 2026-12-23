@@ -109,7 +109,7 @@ pub enum ServerMessage {
         epoch: u32,
         /// The value the node holds, `null` while the connection has none.
         #[ts(type = "Record<string, unknown> | null")]
-        presence: Box<RawValue>,
+        presence: Option<Box<RawValue>>,
     },
     NotAMember {
         channel: String,
@@ -239,7 +239,7 @@ mod tests {
             code: PresenceRefusal::LimitExceeded,
             message: "presence is 2048 bytes, over the limit of 1024".to_owned(),
             epoch: 1,
-            presence: RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap(),
+            presence: Some(RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap()),
         })
         .unwrap();
 
@@ -256,7 +256,7 @@ mod tests {
             code: PresenceRefusal::LimitExceeded,
             message: "presence is 2048 bytes, over the limit of 1024".to_owned(),
             epoch: 1,
-            presence: RawValue::NULL.to_owned(),
+            presence: None,
         })
         .unwrap();
 
@@ -433,14 +433,14 @@ mod tests {
                 code: PresenceRefusal::LimitExceeded,
                 message: "over the limit".to_owned(),
                 epoch: 2,
-                presence: payload(),
+                presence: Some(payload()),
             },
             ServerMessage::PresenceRefused {
                 channel: channel(),
                 code: PresenceRefusal::LimitExceeded,
                 message: "over the limit".to_owned(),
                 epoch: 1,
-                presence: RawValue::NULL.to_owned(),
+                presence: None,
             },
             ServerMessage::NotAMember { channel: channel() },
         ] {

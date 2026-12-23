@@ -107,6 +107,7 @@ pub(super) async fn leave(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 pub(super) async fn set_presence(
     channel: String,
     payload: Box<RawValue>,
+    epoch: u32,
     ctx: &Ctx<'_>,
 ) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
@@ -120,20 +121,33 @@ pub(super) async fn set_presence(
             &channel,
             conn_id,
             payload,
+            epoch,
         )
         .await
     {
+        let message = e.to_string();
+
         let reply = match e {
             WritePresenceError::NotAMember => ServerMessage::NotAMember { channel },
-            WritePresenceError::TooLarge { .. } => ServerMessage::PresenceRefused {
+            WritePresenceError::TooLarge {
+                epoch, presence, ..
+            } => ServerMessage::PresenceRefused {
                 channel,
                 code: PresenceRefusal::LimitExceeded,
-                message: e.to_string(),
-                epoch: 0,
-                presence: RawValue::NULL.to_owned(),
+                message,
+                epoch,
+                presence,
             },
+            WritePresenceError::FutureEpoch { .. } => {
+                return Err(Exit::close(
+                    StatusCode::UnsupportedData,
+                    anyhow!(e).context("setting a presence"),
+                ));
+            }
             // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-            WritePresenceError::Unstored(_) | WritePresenceError::Unpublished(_) => {
+            WritePresenceError::EpochExhausted
+            | WritePresenceError::Unstored(_)
+            | WritePresenceError::Unpublished(_) => {
                 return Err(Exit::Drop(anyhow!(e).context("setting a presence")));
             }
         };
@@ -147,6 +161,7 @@ pub(super) async fn set_presence(
 pub(super) async fn patch_presence(
     channel: String,
     patch: Box<RawValue>,
+    epoch: u32,
     ctx: &Ctx<'_>,
 ) -> Result<(), Exit> {
     let (session, conn_id) = authenticated(ctx.auth_state)?;
@@ -160,20 +175,33 @@ pub(super) async fn patch_presence(
             &channel,
             conn_id,
             patch,
+            epoch,
         )
         .await
     {
+        let message = e.to_string();
+
         let reply = match e {
             WritePresenceError::NotAMember => ServerMessage::NotAMember { channel },
-            WritePresenceError::TooLarge { .. } => ServerMessage::PresenceRefused {
+            WritePresenceError::TooLarge {
+                epoch, presence, ..
+            } => ServerMessage::PresenceRefused {
                 channel,
                 code: PresenceRefusal::LimitExceeded,
-                message: e.to_string(),
-                epoch: 0,
-                presence: RawValue::NULL.to_owned(),
+                message,
+                epoch,
+                presence,
             },
+            WritePresenceError::FutureEpoch { .. } => {
+                return Err(Exit::close(
+                    StatusCode::UnsupportedData,
+                    anyhow!(e).context("patching a presence"),
+                ));
+            }
             // `Storage` or `Bus` failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-            WritePresenceError::Unstored(_) | WritePresenceError::Unpublished(_) => {
+            WritePresenceError::EpochExhausted
+            | WritePresenceError::Unstored(_)
+            | WritePresenceError::Unpublished(_) => {
                 return Err(Exit::Drop(anyhow!(e).context("patching a presence")));
             }
         };

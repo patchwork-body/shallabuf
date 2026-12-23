@@ -61,11 +61,15 @@ pub(super) async fn route(msg: ClientMessage, ctx: &mut Ctx<'_>) -> Result<(), E
         ClientMessage::Join { channel } => channel::join(channel, ctx).await,
         ClientMessage::Leave { channel } => channel::leave(channel, ctx).await,
         ClientMessage::PresenceSet {
-            channel, payload, ..
-        } => channel::set_presence(channel, payload, ctx).await,
+            channel,
+            payload,
+            epoch,
+        } => channel::set_presence(channel, payload, epoch, ctx).await,
         ClientMessage::PresencePatch {
-            channel, payload, ..
-        } => channel::patch_presence(channel, payload, ctx).await,
+            channel,
+            payload,
+            epoch,
+        } => channel::patch_presence(channel, payload, epoch, ctx).await,
     }
 }
 
