@@ -99,10 +99,11 @@ The forces:
    Joining alone (by default) shows nothing to the other members.
    A presence appears on the first successful write.
 
-   Both presence writes carry the membership's epoch, starting at 0.
+   Both presence writes carry the presence's epoch, starting at 0 when the connection joins the channel.
+   The epoch exists before the presence has a value, so a refused first write advances it too.
    A repeat `join` keeps it, and leaving ends it.
    For a write with a valid channel id, the node checks membership first (rule 10).
-   It then compares the write's epoch with the membership's epoch before checking capacity.
+   It then compares the write's epoch with the presence's epoch before checking capacity.
 
    - An earlier epoch means the node has already sent a refusal for that epoch.
      The node silently ignores the write.
@@ -371,7 +372,7 @@ The forces:
   ([0002](0002-bounded-uncompressed-websocket-traffic.md), rule 4).
 
 - **Writes sent right after a refused one are lost.**
-  The node ignores subsequent writes to that membership in the old epoch,
+  The node ignores subsequent writes to that presence in the old epoch,
   typically about one round trip's worth.
   They were written on top of a value the node never accepted,
   so applying them could leave the client and the node holding different presences.
