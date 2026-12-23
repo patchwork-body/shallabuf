@@ -24,6 +24,6 @@ payload: Record<string, unknown>, } | { "type": "presence_departed", channel: st
  */
 channel: string, code: JoinRefusal, message: string, } | { "type": "presence_refused", channel: string, code: PresenceRefusal, message: string, epoch: number, 
 /**
- * The value the node holds, `null` while the connection has none.
+ * The value the node holds, `null` when there's no presence.
  */
 presence: Record<string, unknown> | null, } | { "type": "not_a_member", channel: string, };
