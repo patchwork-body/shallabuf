@@ -91,6 +91,22 @@ cfg::config! {
     second: Section,
 }
 
+#[derive(Debug, Error)]
+#[error("sections must not share a name")]
+pub struct SharedName;
+
+impl Validate for Config {
+    type Error = SharedName;
+
+    fn validate(&self) -> Result<(), Self::Error> {
+        if self.first.name == self.second.name {
+            return Err(SharedName);
+        }
+
+        Ok(())
+    }
+}
+
 #[test]
 fn config_macro_loads_each_field_from_its_own_prefix() {
     let config = with_vars(
@@ -128,4 +144,21 @@ fn config_macro_fails_on_the_first_section_that_fails() {
     .unwrap_err();
 
     assert_eq!(err.to_string(), "loading SECOND_* env vars");
+}
+
+#[test]
+fn config_macro_validates_sections_together() {
+    let err = with_vars(
+        [
+            ("FIRST_NAME", Some("alpha")),
+            ("FIRST_COUNT", Some("1")),
+            ("SECOND_NAME", Some("alpha")),
+            ("SECOND_COUNT", Some("2")),
+        ],
+        Config::from_env,
+    )
+    .unwrap_err();
+
+    assert_eq!(err.to_string(), "validating the config across sections");
+    assert!(err.downcast_ref::<SharedName>().is_some(), "{err:#}");
 }
