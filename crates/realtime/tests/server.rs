@@ -55,7 +55,7 @@ fn presence_refused(
         code: PresenceRefusal::LimitExceeded,
         message: format!("presence is {size} bytes, over the limit of 1024"),
         epoch,
-        presence: presence.map(|value| serde_json::value::to_raw_value(&value).unwrap()),
+        presence: serde_json::value::to_raw_value(&presence).unwrap(),
     })
 }
 

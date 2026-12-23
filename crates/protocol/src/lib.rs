@@ -107,9 +107,9 @@ pub enum ServerMessage {
         code: PresenceRefusal,
         message: String,
         epoch: u32,
-        /// The value the node holds, `null` while the connection has none.
+        /// The value the node holds, `null` when there's no presence.
         #[ts(type = "Record<string, unknown> | null")]
-        presence: Option<Box<RawValue>>,
+        presence: Box<RawValue>,
     },
     NotAMember {
         channel: String,
@@ -239,7 +239,7 @@ mod tests {
             code: PresenceRefusal::LimitExceeded,
             message: "presence is 2048 bytes, over the limit of 1024".to_owned(),
             epoch: 1,
-            presence: Some(RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap()),
+            presence: RawValue::from_string(r#"{"a":1}"#.to_owned()).unwrap(),
         })
         .unwrap();
 
@@ -256,11 +256,18 @@ mod tests {
             code: PresenceRefusal::LimitExceeded,
             message: "presence is 2048 bytes, over the limit of 1024".to_owned(),
             epoch: 1,
-            presence: None,
+            presence: RawValue::NULL.to_owned(),
         })
         .unwrap();
 
         assert!(json.ends_with(r#","epoch":1,"presence":null}"#), "{json}");
+    }
+
+    #[test]
+    fn presence_refused_requires_presence_field() {
+        let json = r#"{"type":"presence_refused","channel":"T0nMGF0mGukMGIjoa3GBYQ","code":"limit_exceeded","message":"over the limit","epoch":1}"#;
+
+        assert!(serde_json::from_str::<ServerMessage>(json).is_err());
     }
 
     #[test]
@@ -433,14 +440,14 @@ mod tests {
                 code: PresenceRefusal::LimitExceeded,
                 message: "over the limit".to_owned(),
                 epoch: 2,
-                presence: Some(payload()),
+                presence: payload(),
             },
             ServerMessage::PresenceRefused {
                 channel: channel(),
                 code: PresenceRefusal::LimitExceeded,
                 message: "over the limit".to_owned(),
                 epoch: 1,
-                presence: None,
+                presence: RawValue::NULL.to_owned(),
             },
             ServerMessage::NotAMember { channel: channel() },
         ] {

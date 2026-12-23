@@ -136,7 +136,7 @@ pub(super) async fn set_presence(
                 code: PresenceRefusal::LimitExceeded,
                 message,
                 epoch,
-                presence,
+                presence: presence.unwrap_or_else(|| RawValue::NULL.to_owned()),
             },
             WritePresenceError::FutureEpoch { .. } => {
                 return Err(Exit::close(
@@ -190,7 +190,7 @@ pub(super) async fn patch_presence(
                 code: PresenceRefusal::LimitExceeded,
                 message,
                 epoch,
-                presence,
+                presence: presence.unwrap_or_else(|| RawValue::NULL.to_owned()),
             },
             WritePresenceError::FutureEpoch { .. } => {
                 return Err(Exit::close(
