@@ -43,10 +43,22 @@ pub fn load_config<T: DeserializeOwned + Validate>(prefix: &str) -> anyhow::Resu
 /// Each field is loaded via [`load_config`] from the env vars prefixed with
 /// the field's own name, uppercased (e.g. `server` reads `SERVER_*`, `database` reads `DATABASE_*`).
 ///
+/// Validation has two levels:
+/// - each section validates itself as it loads;
+/// - `Config` validates the limits across sections, through the caller's [`Validate`] impl.
+///
 /// ```ignore
 /// cfg::config! {
 ///     server: ServerConfig,
 ///     database: DatabaseConfig,
+/// }
+///
+/// impl cfg::Validate for Config {
+///     type Error = std::convert::Infallible;
+///
+///     fn validate(&self) -> Result<(), Self::Error> {
+///         Ok(())
+///     }
 /// }
 /// ```
 #[macro_export]
@@ -64,10 +76,18 @@ macro_rules! config {
             /// - a required environment variable is missing;
             /// - a value can't be parsed into its config type;
             /// - a config section fails its own validation;
+            /// - the sections together break a limit that spans them;
             pub fn from_env() -> ::anyhow::Result<Self> {
-                Ok(Self {
+                let config = Self {
                     $($field: $crate::load_config(&::std::stringify!($field).to_uppercase())?,)+
-                })
+                };
+
+                ::anyhow::Context::context(
+                    $crate::Validate::validate(&config),
+                    "validating the config across sections",
+                )?;
+
+                Ok(config)
             }
         }
     };
