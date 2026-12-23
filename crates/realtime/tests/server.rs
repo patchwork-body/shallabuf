@@ -3,7 +3,10 @@ mod helpers;
 
 use futures_util::{SinkExt, StreamExt};
 use helpers::{TestClient, TestServer, assert_accepted, assert_rejected, to_message};
-use protocol::{ClientMessage, JoinRefusal, PresenceOwner, PresenceRefusal, ServerMessage};
+use protocol::{
+    ClientMessage, JoinRefusal, MAX_CHANNEL_NAME_BYTES, PresenceOwner, PresenceRefusal,
+    ServerMessage,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::{
@@ -28,15 +31,23 @@ const CANVAS: &str = "canvas:42";
 const CANVAS_ID: &str = "T0nMGF0mGukMGIjoa3GBYQ";
 const CANVAS_SUBJECT: &str = "ch.app.T0nMGF0mGukMGIjoa3GBYQ";
 
-/// The longest channel name whose `joined` fits the default 64 KiB message limit.
-fn largest_joinable_channel() -> String {
-    let envelope = to_message(&ServerMessage::Joined {
+/// The longest channel name a `join` carries within the default 64 KiB message limit.
+fn name_filling_join() -> String {
+    let envelope = to_message(&ClientMessage::Join {
         channel: String::new(),
-        id: CANVAS_ID.to_owned(),
     })
     .len();
 
     "x".repeat(64 * 1024 - envelope)
+}
+
+/// The `join_refused` of a `join` naming `channel`, a name over `MAX_CHANNEL_NAME_BYTES`.
+fn name_too_long(channel: &str) -> Message {
+    to_message(&ServerMessage::JoinRefused {
+        channel: channel.to_owned(),
+        code: JoinRefusal::ChannelNameTooLong,
+        message: format!("channel name is over {MAX_CHANNEL_NAME_BYTES} bytes limit"),
+    })
 }
 
 /// Presence ceiling 1 KiB.
@@ -48,7 +59,7 @@ fn presence_refused(
     channel: &str,
     size: usize,
     epoch: u32,
-    presence: Option<serde_json::Value>,
+    presence: Option<&serde_json::Value>,
 ) -> Message {
     to_message(&ServerMessage::PresenceRefused {
         channel: channel.to_owned(),
@@ -564,19 +575,6 @@ async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
     ws.assert_dropped_after_queued().await;
 }
 
-#[tokio::test]
-async fn joined_for_join_at_message_limit_arrives() {
-    let server = TestServer::start().await;
-    let mut ws = client(&server).await;
-    // a `join` of exactly the 64 KiB message limit: its `joined` is larger, within the outgoing cap
-    let envelope = to_message(&ClientMessage::Join {
-        channel: String::new(),
-    })
-    .len();
-
-    ws.join(&"x".repeat(64 * 1024 - envelope)).await;
-}
-
 /// Message limit 2 KiB, the least that holds a 1 KiB presence and its envelope,
 /// so the outgoing cap is 2 KiB plus the envelope.
 const TWO_KIB_MESSAGES: [(&str, &str); 3] = [
@@ -995,7 +993,7 @@ async fn refused_patch_moves_epoch_and_older_writes_are_ignored() {
     let size = json!({"x": 2, "pad": pad}).to_string().len();
     assert_eq!(
         alice.next().await,
-        presence_refused(&canvas, size, 1, Some(json!({"x": 2})))
+        presence_refused(&canvas, size, 1, Some(&json!({"x": 2})))
     );
 
     alice.patch_presence_at(&canvas, json!({"x": 4}), 1).await;
@@ -1282,7 +1280,7 @@ async fn small_patch_growing_presence_over_size_limit_is_refused() {
 
     assert_eq!(
         alice.next().await,
-        presence_refused(&canvas, size, 1, Some(json!({"padding": padding})))
+        presence_refused(&canvas, size, 1, Some(&json!({"padding": padding})))
     );
 
     // the presence keeps its previous value, here and for every member
@@ -1319,6 +1317,67 @@ async fn join_with_an_empty_name_is_refused() {
             message: "channel name is empty".to_owned()
         })
     );
+}
+
+#[tokio::test]
+async fn join_at_name_limit_joins() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    ws.join(&"x".repeat(MAX_CHANNEL_NAME_BYTES)).await;
+}
+
+#[tokio::test]
+async fn join_over_name_limit_is_refused_and_other_channels_keep_working() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+
+    let name = "x".repeat(MAX_CHANNEL_NAME_BYTES + 1);
+    ws.send(to_message(&ClientMessage::Join {
+        channel: name.clone(),
+    }))
+    .await;
+
+    assert_eq!(ws.next().await, name_too_long(&name));
+
+    server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
+
+    assert_eq!(ws.next().await, Message::text(r#"{"n":1}"#));
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn join_at_message_limit_is_refused_as_too_long() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    let name = name_filling_join();
+    ws.send(to_message(&ClientMessage::Join {
+        channel: name.clone(),
+    }))
+    .await;
+
+    assert_eq!(ws.next().await, name_too_long(&name));
+    ws.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn name_limit_counts_bytes_not_characters() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    // "é" is 2 bytes of UTF-8
+    let at_limit = "é".repeat(MAX_CHANNEL_NAME_BYTES / 2);
+    ws.join(&at_limit).await;
+
+    let over_limit = "é".repeat(MAX_CHANNEL_NAME_BYTES / 2 + 1);
+    ws.send(to_message(&ClientMessage::Join {
+        channel: over_limit.clone(),
+    }))
+    .await;
+
+    assert_eq!(ws.next().await, name_too_long(&over_limit));
 }
 
 #[tokio::test]
@@ -1440,9 +1499,9 @@ async fn non_reading_client_does_not_block_shutdown() {
     let (mut tx, _rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `join` answered by a `joined` at the 64 KiB message limit
+    // a `join` at the 64 KiB message limit, answered by a `join_refused` echoing its name
     let request = to_message(&ClientMessage::Join {
-        channel: largest_joinable_channel(),
+        channel: name_filling_join(),
     });
     let mut stalled = false;
 
@@ -1482,9 +1541,9 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
     let (mut tx, mut rx) = ws.split();
 
     // once our own send stalls, the server has stopped reading: it's stuck mid-reply
-    // a `join` answered by a `joined` at the 64 KiB message limit
+    // a `join` at the 64 KiB message limit, answered by a `join_refused` echoing its name
     let request = to_message(&ClientMessage::Join {
-        channel: largest_joinable_channel(),
+        channel: name_filling_join(),
     });
     let mut stuck = false;
 
@@ -1526,9 +1585,9 @@ async fn new_connections_are_refused_while_draining() {
     server.authenticate(&mut ws).await;
 
     let (mut tx, _rx) = ws.split();
-    // a `join` answered by a `joined` at the 64 KiB message limit
+    // a `join` at the 64 KiB message limit, answered by a `join_refused` echoing its name
     let request = to_message(&ClientMessage::Join {
-        channel: largest_joinable_channel(),
+        channel: name_filling_join(),
     });
     let mut stuck = false;
 
