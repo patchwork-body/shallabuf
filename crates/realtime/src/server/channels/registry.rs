@@ -466,10 +466,6 @@ impl Registry {
             .await
             .ok_or(WritePresenceError::NotAMember)?;
 
-        let parsed_patch = serde_json::from_str::<Map<String, Value>>(patch.get())
-            .context("parsing the patch")
-            .map_err(WritePresenceError::Unstored)?;
-
         let mut subscribers = subscribers.lock().await;
 
         let subscriber = subscribers
@@ -483,6 +479,10 @@ impl Registry {
             debug!(%conn_id, channel_id, epoch, current = presence.epoch, "write from an earlier epoch ignored");
             return Ok(());
         }
+
+        let parsed_patch = serde_json::from_str::<Map<String, Value>>(patch.get())
+            .context("parsing the patch")
+            .map_err(WritePresenceError::Unstored)?;
 
         let payload = presence
             .merged(&parsed_patch)

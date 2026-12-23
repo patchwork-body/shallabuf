@@ -1030,6 +1030,47 @@ async fn write_from_later_epoch_closes_connection() {
     }
 }
 
+/// `RawValue` accepts this object, but parsing it for the merge exceeds Serde's recursion limit.
+fn deep_patch() -> serde_json::Value {
+    let mut nested = json!(0);
+    for _ in 0..130 {
+        nested = serde_json::Value::Array(vec![nested]);
+    }
+    json!({"x": nested})
+}
+
+#[tokio::test]
+async fn deep_patch_from_earlier_epoch_is_ignored() {
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    let oversized = json!({"padding": "x".repeat(1024)});
+    let size = oversized.to_string().len();
+    ws.set_presence(&canvas, oversized.clone()).await;
+    assert_eq!(ws.next().await, presence_refused(&canvas, size, 1, None));
+
+    ws.patch_presence(&canvas, deep_patch()).await;
+
+    // The next refusal proves the stale patch left both the epoch and the value alone.
+    ws.set_presence_at(&canvas, oversized, 1).await;
+    assert_eq!(ws.next().await, presence_refused(&canvas, size, 2, None));
+}
+
+#[tokio::test]
+async fn deep_patch_from_later_epoch_closes_with_1003() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    ws.patch_presence_at(&canvas, deep_patch(), 1).await;
+
+    match ws.next().await {
+        Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Unsupported),
+        other => panic!("expected a close frame with code 1003, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn repeated_join_keeps_epoch() {
     let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
