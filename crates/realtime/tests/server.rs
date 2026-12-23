@@ -435,12 +435,13 @@ async fn joining_sends_joined_then_every_presence() {
 
 #[tokio::test]
 async fn snapshot_larger_than_the_outbox_arrives_in_full() {
-    const MEMBERS: usize = 4;
+    const MEMBERS: usize = 6;
 
     let server = TestServer::start_with(&[
         ("SERVER_MAX_OUTBOX_MESSAGES", "2"),
-        ("SERVER_MAX_FRAME_KIB", "1"),
-        ("SERVER_MAX_MESSAGE_KIB", "1"),
+        ("SERVER_MAX_FRAME_KIB", "2"),
+        ("SERVER_MAX_MESSAGE_KIB", "2"),
+        ("CHANNEL_MAX_STATE_KIB", "1"),
     ])
     .await;
     // open until the snapshot is read: closing a connection deletes its presence
@@ -450,7 +451,7 @@ async fn snapshot_larger_than_the_outbox_arrives_in_full() {
         let mut ws = client(&server).await;
         let canvas = ws.join(CANVAS).await;
         ws.presences_arrived(n).await;
-        // two of them pass the outgoing cap: the snapshot takes more WebSocket messages than the outbox holds
+        // three of them pass the outgoing cap: the snapshot takes more WebSocket messages than the outbox holds
         ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(900) }))
             .await;
         // answered only after the write before it: a connection handles one message at a time
@@ -576,13 +577,15 @@ async fn joined_for_join_at_message_limit_arrives() {
     ws.join(&"x".repeat(64 * 1024 - envelope)).await;
 }
 
-/// Message limit 1 KiB, so the outgoing cap is 1 KiB plus the envelope.
-const ONE_KIB_MESSAGES: [(&str, &str); 2] = [
-    ("SERVER_MAX_FRAME_KIB", "1"),
-    ("SERVER_MAX_MESSAGE_KIB", "1"),
+/// Message limit 2 KiB, the least that holds a 1 KiB presence and its envelope,
+/// so the outgoing cap is 2 KiB plus the envelope.
+const TWO_KIB_MESSAGES: [(&str, &str); 3] = [
+    ("SERVER_MAX_FRAME_KIB", "2"),
+    ("SERVER_MAX_MESSAGE_KIB", "2"),
+    ("CHANNEL_MAX_STATE_KIB", "1"),
 ];
 
-const ONE_KIB_OUTGOING_CAP: usize = 1024 + protocol::MAX_ENVELOPE_BYTES;
+const TWO_KIB_OUTGOING_CAP: usize = 2048 + protocol::MAX_ENVELOPE_BYTES;
 
 /// A JSON object of exactly `len` bytes.
 fn update_of(len: usize) -> String {
@@ -593,12 +596,12 @@ fn update_of(len: usize) -> String {
 
 #[tokio::test]
 async fn update_over_outgoing_cap_is_skipped() {
-    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
+    let server = TestServer::start_with(&TWO_KIB_MESSAGES).await;
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
 
     server
-        .publish(CANVAS_SUBJECT, &update_of(ONE_KIB_OUTGOING_CAP + 1))
+        .publish(CANVAS_SUBJECT, &update_of(TWO_KIB_OUTGOING_CAP + 1))
         .await;
     server.publish(CANVAS_SUBJECT, r#"{"n":1}"#).await;
 
@@ -608,12 +611,12 @@ async fn update_over_outgoing_cap_is_skipped() {
 
 #[tokio::test]
 async fn update_at_outgoing_cap_arrives() {
-    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
+    let server = TestServer::start_with(&TWO_KIB_MESSAGES).await;
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
 
-    // over the 1 KiB a client may send, as a reply carrying a full request is
-    let update = update_of(ONE_KIB_OUTGOING_CAP);
+    // over the 2 KiB a client may send, as a reply carrying a full request is
+    let update = update_of(TWO_KIB_OUTGOING_CAP);
     server.publish(CANVAS_SUBJECT, &update).await;
 
     assert_eq!(ws.next().await, Message::text(update));
@@ -624,7 +627,7 @@ async fn update_at_outgoing_cap_arrives() {
 async fn presences_are_batched_within_outgoing_cap() {
     const MEMBERS: usize = 6;
 
-    let server = TestServer::start_with(&ONE_KIB_MESSAGES).await;
+    let server = TestServer::start_with(&TWO_KIB_MESSAGES).await;
     // open until the presences are read: closing a connection deletes its presence
     let mut members = Vec::new();
 
@@ -633,7 +636,7 @@ async fn presences_are_batched_within_outgoing_cap() {
         let canvas = ws.join(CANVAS).await;
         ws.presences_arrived(n).await;
         // about a third of the outgoing cap once sent as a `presence_arrived`
-        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(550) }))
+        ws.set_presence(&canvas, json!({ "n": n, "pad": "x".repeat(900) }))
             .await;
         // answered only after the write before it: a connection handles one message at a time
         ws.leave(&format!("{:022}", 0)).await;
@@ -654,7 +657,7 @@ async fn presences_are_batched_within_outgoing_cap() {
         let text = frame.to_text().unwrap().to_owned();
 
         assert!(
-            text.len() <= ONE_KIB_OUTGOING_CAP,
+            text.len() <= TWO_KIB_OUTGOING_CAP,
             "{} bytes: {text}",
             text.len()
         );
@@ -1579,10 +1582,12 @@ async fn new_connections_are_refused_while_draining() {
         .unwrap();
 }
 
-/// Frame limit 1 KiB, message limit 2 KiB.
-const SMALL_LIMITS: [(&str, &str); 2] = [
+/// Frame limit 1 KiB, message limit 2 KiB,
+/// and a 1 KiB presence ceiling that leaves room for the envelope within the message limit.
+const SMALL_LIMITS: [(&str, &str); 3] = [
     ("SERVER_MAX_FRAME_KIB", "1"),
     ("SERVER_MAX_MESSAGE_KIB", "2"),
+    ("CHANNEL_MAX_STATE_KIB", "1"),
 ];
 
 #[tokio::test]
