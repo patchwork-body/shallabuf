@@ -11,7 +11,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::{
     ChannelAddress,
@@ -31,8 +31,23 @@ pub(in crate::server) enum WritePresenceError {
     #[error("not a member of this channel")]
     NotAMember,
 
+    /// Refused: the write moved the presence's epoch on to `epoch`,
+    /// and the presence keeps its value, `presence`.
     #[error("presence is {size} bytes, over the limit of {max}")]
-    TooLarge { size: usize, max: usize },
+    TooLarge {
+        size: usize,
+        max: usize,
+        epoch: u32,
+        presence: Option<Box<RawValue>>,
+    },
+
+    /// No refusal ever gave out the write's epoch: a client bug.
+    #[error("write from epoch {epoch}, ahead of the presence's epoch {current}")]
+    FutureEpoch { epoch: u32, current: u32 },
+
+    /// Only a fresh connection, starting its presences over at epoch 0, can write again.
+    #[error("the presence's epoch can't count another refusal")]
+    EpochExhausted,
 
     /// Redis didn't store the presence, so it can't be broadcast.
     #[error("storing the presence in Redis")]
@@ -93,7 +108,7 @@ impl Channels {
 
         let had_presence = subscribers
             .remove(conn_id)
-            .is_some_and(|subscriber| subscriber.presence.is_some());
+            .is_some_and(|subscriber| subscriber.presence.value.is_some());
 
         if !subscribers.is_empty() {
             return had_presence;
@@ -198,7 +213,7 @@ impl Registry {
         let subject = ChannelAddress::new(app_id, channel_id);
         let subscriber = Subscriber {
             outbox,
-            presence: None,
+            presence: Presence::default(),
             delivery: Delivery::Holding(Vec::new()),
         };
 
@@ -343,7 +358,8 @@ impl Registry {
     ///
     /// Returns an error if:
     /// - the connection isn't a member of the channel;
-    /// - the presence is over its size limit;
+    /// - the write's epoch is ahead of the presence's;
+    /// - the presence is over its size limit, which moves its epoch on;
     /// - storage doesn't store it within the command timeout;
     /// - the bus doesn't take it within the publish timeout;
     pub(in crate::server) async fn set_presence(
@@ -353,17 +369,8 @@ impl Registry {
         channel_id: &str,
         conn_id: &ConnId,
         payload: Box<RawValue>,
+        epoch: u32,
     ) -> Result<(), WritePresenceError> {
-        let max_payload_size = self.config.channel.max_state_bytes();
-        let payload_size = payload.get().len();
-
-        if payload_size > max_payload_size {
-            return Err(WritePresenceError::TooLarge {
-                size: payload_size,
-                max: max_payload_size,
-            });
-        }
-
         let address = ChannelAddress::new(app_id, channel_id);
 
         let subscribers = self
@@ -378,7 +385,29 @@ impl Registry {
             .ok_or(WritePresenceError::NotAMember)?;
 
         // only this connection writes its presence, one message at a time
-        let presence = subscriber.presence.get_or_insert_default();
+        let presence = &mut subscriber.presence;
+
+        if presence.is_stale(epoch)? {
+            debug!(%conn_id, channel_id, epoch, current = presence.epoch, "write from an earlier epoch ignored");
+            return Ok(());
+        }
+
+        let max_payload_size = self.config.channel.max_state_bytes();
+        let payload_size = payload.get().len();
+
+        if payload_size > max_payload_size {
+            let epoch = presence
+                .next_epoch()
+                .ok_or(WritePresenceError::EpochExhausted)?;
+
+            return Err(WritePresenceError::TooLarge {
+                size: payload_size,
+                max: max_payload_size,
+                epoch,
+                presence: presence.value.clone(),
+            });
+        }
+
         presence.set(payload.clone());
         let version = presence.version;
 
@@ -417,7 +446,8 @@ impl Registry {
     ///
     /// Returns an error if:
     /// - the connection isn't a member of the channel;
-    /// - the merged presence is over its size limit;
+    /// - the write's epoch is ahead of the presence's;
+    /// - the merged presence is over its size limit, which moves its epoch on;
     /// - storage doesn't store it within the command timeout;
     /// - the bus doesn't take it within the publish timeout;
     pub(in crate::server) async fn patch_presence(
@@ -427,6 +457,7 @@ impl Registry {
         channel_id: &str,
         conn_id: &ConnId,
         patch: Box<RawValue>,
+        epoch: u32,
     ) -> Result<(), WritePresenceError> {
         let address = ChannelAddress::new(app_id, channel_id);
 
@@ -446,31 +477,38 @@ impl Registry {
             .ok_or(WritePresenceError::NotAMember)?;
 
         // only this connection writes its presence, one message at a time
-        let empty_presence = Presence::default();
+        let presence = &mut subscriber.presence;
 
-        let next_presence = subscriber
-            .presence
-            .as_ref()
-            .unwrap_or(&empty_presence)
-            .patch(&parsed_patch)
+        if presence.is_stale(epoch)? {
+            debug!(%conn_id, channel_id, epoch, current = presence.epoch, "write from an earlier epoch ignored");
+            return Ok(());
+        }
+
+        let payload = presence
+            .merged(&parsed_patch)
             .map_err(WritePresenceError::Unstored)?;
-
-        let payload = next_presence.payload.clone();
 
         let max_payload_size = self.config.channel.max_state_bytes();
         let payload_size = payload.get().len();
 
         if payload_size > max_payload_size {
+            let epoch = presence
+                .next_epoch()
+                .ok_or(WritePresenceError::EpochExhausted)?;
+
             return Err(WritePresenceError::TooLarge {
                 size: payload_size,
                 max: max_payload_size,
+                epoch,
+                presence: presence.value.clone(),
             });
         }
 
-        let version = next_presence.version;
-        // a first write has no value to patch: members get it in full
-        let patch_as_first_presence = subscriber.presence.is_none();
-        subscriber.presence = Some(next_presence);
+        // a first write has no value to patch
+        let patch_as_first_presence = presence.value.is_none();
+
+        presence.set(payload.clone());
+        let version = presence.version;
 
         drop(subscribers);
 

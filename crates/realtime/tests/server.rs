@@ -39,23 +39,24 @@ fn largest_joinable_channel() -> String {
     "x".repeat(64 * 1024 - envelope)
 }
 
-/// Asserts `msg` is a `presence_refused` on `channel`, with `limit_exceeded` and `message`.
-/// Checks every field but `epoch` and `presence`.
-fn assert_presence_refused(msg: &Message, channel: &str, message: &str) {
-    let refused = msg
-        .to_text()
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .unwrap_or_else(|| panic!("expected `presence_refused`, got {msg:?}"));
+/// Presence ceiling 1 KiB.
+const ONE_KIB_PRESENCES: [(&str, &str); 1] = [("CHANNEL_MAX_STATE_KIB", "1")];
 
-    assert_eq!(refused["type"], "presence_refused", "{msg:?}");
-    assert_eq!(refused["channel"], channel, "{msg:?}");
-    assert_eq!(
-        refused["code"],
-        serde_json::to_value(PresenceRefusal::LimitExceeded).unwrap(),
-        "{msg:?}"
-    );
-    assert_eq!(refused["message"], message, "{msg:?}");
+/// The `presence_refused` of a write growing the presence to `size` bytes, over the 1 KiB ceiling.
+/// `presence` is the value the node holds, `None` while it holds none.
+fn presence_refused(
+    channel: &str,
+    size: usize,
+    epoch: u32,
+    presence: Option<serde_json::Value>,
+) -> Message {
+    to_message(&ServerMessage::PresenceRefused {
+        channel: channel.to_owned(),
+        code: PresenceRefusal::LimitExceeded,
+        message: format!("presence is {size} bytes, over the limit of 1024"),
+        epoch,
+        presence: presence.map(|value| serde_json::value::to_raw_value(&value).unwrap()),
+    })
 }
 
 /// Connects and authenticates.
@@ -959,7 +960,7 @@ async fn channel_must_be_an_id_that_join_assigns() {
 
 #[tokio::test]
 async fn presence_set_over_the_size_limit_is_refused() {
-    let server = TestServer::start_with(&[("CHANNEL_MAX_STATE_KIB", "1")]).await;
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
 
@@ -967,10 +968,103 @@ async fn presence_set_over_the_size_limit_is_refused() {
     let size = oversized.to_string().len();
     ws.set_presence(&canvas, oversized).await;
 
-    assert_presence_refused(
-        &ws.next().await,
-        &canvas,
-        &format!("presence is {size} bytes, over the limit of 1024"),
+    // a refused first write moves the epoch on too, and there's no value to hold yet
+    assert_eq!(ws.next().await, presence_refused(&canvas, size, 1, None));
+}
+
+#[tokio::test]
+async fn refused_patch_moves_epoch_and_older_writes_are_ignored() {
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.set_presence(&canvas, json!({"x": 1})).await;
+    bob.presences_arrived(1).await;
+    alice.patch_presence(&canvas, json!({"x": 2})).await;
+
+    // sent together, as a client does before it hears of the refusal
+    let pad = "x".repeat(1024);
+    alice.patch_presence(&canvas, json!({"pad": pad})).await;
+    alice.patch_presence(&canvas, json!({"x": 3})).await;
+
+    let size = json!({"x": 2, "pad": pad}).to_string().len();
+    assert_eq!(
+        alice.next().await,
+        presence_refused(&canvas, size, 1, Some(json!({"x": 2})))
+    );
+
+    alice.patch_presence_at(&canvas, json!({"x": 4}), 1).await;
+
+    // `{"x": 3}` came from epoch 0, after the refusal moved it on: never applied
+    for expected in [json!({"x": 2}), json!({"x": 4})] {
+        let msg = bob.next().await;
+        let patched: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+
+        assert_eq!(patched["type"], "presence_patched", "{msg:?}");
+        assert_eq!(patched["payload"], expected, "{msg:?}");
+    }
+    bob.assert_nothing_more().await;
+    alice.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn write_from_later_epoch_closes_connection() {
+    for patch in [false, true] {
+        let server = TestServer::start().await;
+        let mut ws = client(&server).await;
+        let canvas = ws.join(CANVAS).await;
+
+        // no refusal ever gave out epoch 1
+        if patch {
+            ws.patch_presence_at(&canvas, json!({"x": 1}), 1).await;
+        } else {
+            ws.set_presence_at(&canvas, json!({"x": 1}), 1).await;
+        }
+
+        match ws.next().await {
+            Message::Close(Some(frame)) => assert_eq!(frame.code, CloseCode::Unsupported),
+            other => panic!("patch: {patch}: expected a close frame, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_join_keeps_epoch() {
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    let oversized = json!({"padding": "x".repeat(1024)});
+    let size = oversized.to_string().len();
+    alice.set_presence(&canvas, oversized).await;
+    assert_eq!(alice.next().await, presence_refused(&canvas, size, 1, None));
+
+    alice.join(CANVAS).await;
+    // at epoch 1: a `join` that reset the epoch to 0 would close the connection
+    alice.set_presence_at(&canvas, json!({"x": 1}), 1).await;
+
+    let arrived = bob.presences_arrived(1).await;
+    assert_eq!(arrived[0]["payload"], json!({"x": 1}));
+    alice.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn oversized_write_to_channel_not_joined_is_not_a_member() {
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
+    let mut ws = client(&server).await;
+
+    ws.set_presence(CANVAS_ID, json!({"padding": "x".repeat(1024)}))
+        .await;
+
+    assert_eq!(
+        ws.next().await,
+        to_message(&ServerMessage::NotAMember {
+            channel: CANVAS_ID.to_owned(),
+        })
     );
 }
 
@@ -1126,7 +1220,7 @@ async fn presence_patch_with_payload_other_than_object_closes_connection() {
 
 #[tokio::test]
 async fn small_patch_growing_presence_over_size_limit_is_refused() {
-    let server = TestServer::start_with(&[("CHANNEL_MAX_STATE_KIB", "1")]).await;
+    let server = TestServer::start_with(&ONE_KIB_PRESENCES).await;
     let mut alice = client(&server).await;
     let mut bob = client(&server).await;
     let canvas = alice.join(CANVAS).await;
@@ -1142,10 +1236,9 @@ async fn small_patch_growing_presence_over_size_limit_is_refused() {
     let size = json!({"padding": padding, "more": more}).to_string().len();
     alice.patch_presence(&canvas, json!({"more": more})).await;
 
-    assert_presence_refused(
-        &alice.next().await,
-        &canvas,
-        &format!("presence is {size} bytes, over the limit of 1024"),
+    assert_eq!(
+        alice.next().await,
+        presence_refused(&canvas, size, 1, Some(json!({"padding": padding})))
     );
 
     // the presence keeps its previous value, here and for every member

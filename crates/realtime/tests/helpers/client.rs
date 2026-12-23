@@ -91,9 +91,14 @@ impl TestClient {
         );
     }
 
-    /// Writes `payload`, a JSON object, as the connection's presence in `channel`.
-    /// The node answers only a refusal.
+    /// [`Self::set_presence_at`], at epoch 0.
     pub(crate) async fn set_presence(&mut self, channel: &str, payload: Value) {
+        self.set_presence_at(channel, payload, 0).await;
+    }
+
+    /// Writes `payload`, a JSON object, as the connection's presence in `channel`, at `epoch`.
+    /// The node answers only a refusal.
+    pub(crate) async fn set_presence_at(&mut self, channel: &str, payload: Value, epoch: u32) {
         assert!(
             payload.is_object(),
             "a presence is a JSON object, got {payload}"
@@ -102,14 +107,19 @@ impl TestClient {
         self.send(to_message(&ClientMessage::PresenceSet {
             channel: channel.to_owned(),
             payload: serde_json::value::to_raw_value(&payload).unwrap(),
-            epoch: 0,
+            epoch,
         }))
         .await;
     }
 
-    /// Merges `payload`, a JSON object, into the connection's presence in `channel`.
-    /// The node answers only a refusal.
+    /// [`Self::patch_presence_at`], at epoch 0.
     pub(crate) async fn patch_presence(&mut self, channel: &str, payload: Value) {
+        self.patch_presence_at(channel, payload, 0).await;
+    }
+
+    /// Merges `payload`, a JSON object, into the connection's presence in `channel`, at `epoch`.
+    /// The node answers only a refusal.
+    pub(crate) async fn patch_presence_at(&mut self, channel: &str, payload: Value, epoch: u32) {
         assert!(
             payload.is_object(),
             "a patch is a JSON object, got {payload}"
@@ -118,7 +128,7 @@ impl TestClient {
         self.send(to_message(&ClientMessage::PresencePatch {
             channel: channel.to_owned(),
             payload: serde_json::value::to_raw_value(&payload).unwrap(),
-            epoch: 0,
+            epoch,
         }))
         .await;
     }
