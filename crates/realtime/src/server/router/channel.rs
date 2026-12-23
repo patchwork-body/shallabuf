@@ -1,6 +1,8 @@
 use anyhow::anyhow;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use protocol::{JoinRefusal, PresenceOwner, PresenceRefusal, ServerMessage, StatusCode};
+use protocol::{
+    JoinRefusal, MAX_CHANNEL_NAME_BYTES, PresenceOwner, PresenceRefusal, ServerMessage, StatusCode,
+};
 use sha2::{Digest, Sha256};
 
 use serde_json::value::RawValue;
@@ -27,22 +29,24 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
         return Ok(());
     }
 
+    if channel.len() > MAX_CHANNEL_NAME_BYTES {
+        ctx.outbox
+            .send(&ServerMessage::JoinRefused {
+                channel,
+                code: JoinRefusal::ChannelNameTooLong,
+                message: format!("channel name is over {MAX_CHANNEL_NAME_BYTES} bytes limit"),
+            })
+            .await?;
+
+        return Ok(());
+    }
+
     let hash = Sha256::digest(channel.as_bytes());
     let id = URL_SAFE_NO_PAD.encode(&hash[..16]); // == `CHANNEL_ID_LEN`
     let joined = ServerMessage::Joined {
         channel,
         id: id.clone(),
     };
-
-    // pre-check that `joined` message fits our per message limit,
-    // without this check it will be refused after we sourced the snapshot and subscribed to the channel,
-    // therefore it will be a way more cleanup to do.
-    if !ctx.outbox.fits(&joined) {
-        return Err(Exit::close(
-            StatusCode::UnsupportedData,
-            anyhow!("peer sent a channel name too long for its `joined` to fit the message limit"),
-        ));
-    }
 
     // a connection already in the channel
     if ctx.registry.is_member(&id, conn_id).await {

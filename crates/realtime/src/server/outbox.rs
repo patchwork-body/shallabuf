@@ -140,11 +140,6 @@ impl Outbox {
         self.tx.max_capacity()
     }
 
-    /// Whether `msg`, serialized, is within the size limit.
-    pub(super) fn fits(&self, msg: &ServerMessage) -> bool {
-        serialize(msg).is_ok_and(|serialized| serialized.len() <= self.max_message_bytes)
-    }
-
     /// `serialized`, if it's within the size limit.
     fn within_limit(&self, serialized: Utf8Bytes) -> Result<Utf8Bytes, SendError> {
         if serialized.len() > self.max_message_bytes {
@@ -301,17 +296,5 @@ mod tests {
             Err(SendError::TooLarge { .. })
         ));
         assert!(inbox.try_recv().is_err());
-    }
-
-    #[test]
-    fn fits_tells_whether_serialized_message_is_within_size_limit() {
-        let (outbox, _inbox) = channel(1, MAX_MESSAGE_BYTES, Duration::from_mins(1));
-        let left = |len: usize| ServerMessage::Left {
-            channel: "x".repeat(len),
-        };
-        let envelope = serde_json::to_string(&left(0)).unwrap().len();
-
-        assert!(outbox.fits(&left(MAX_MESSAGE_BYTES - envelope)));
-        assert!(!outbox.fits(&left(MAX_MESSAGE_BYTES - envelope + 1)));
     }
 }
