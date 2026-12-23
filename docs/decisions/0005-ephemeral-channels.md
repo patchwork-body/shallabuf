@@ -217,9 +217,10 @@ The forces:
 11. **Refusals.**
     A refused request gets a reply of its own, and the connection carries on.
     A refused write leaves the presence unchanged.
-    The `presence` field of `presence_refused` carries that value,
-    or `null` if the connection has no presence yet.
-    Its `epoch` is the new epoch (rule 5).
+    Every `presence_refused` must include the `presence` field.
+    It carries the JSON object the node holds,
+    or an explicit `null` if the connection has no presence yet.
+    The `epoch` field carries the new epoch (rule 5).
 
     | Reply              | Refuses                                       | Code                    | When                                                                               |
     |--------------------|-----------------------------------------------|-------------------------|------------------------------------------------------------------------------------|
