@@ -1,7 +1,7 @@
 import { reconnectDelay } from "./backoff";
 import { ChannelRegistry, type Channels } from "./channel";
 import { Events } from "./events";
-import { parseMessage } from "./messages";
+import { parseMessages } from "./messages";
 import { Outbox, type OutboxOptions } from "./outbox";
 import { type ClientMessage, StatusCode } from "./protocol";
 import { renewalDelay } from "./token";
@@ -210,14 +210,8 @@ class RealtimeClient implements Client {
         connection.addEventListener(
           "message",
           (event: MessageEvent) => {
-            const parsed = parseMessage(event.data);
-
-            if (Array.isArray(parsed)) {
-              for (const message of parsed) {
-                this.#channels.route(message);
-              }
-            } else if (parsed !== null) {
-              this.#channels.route(parsed);
+            for (const message of parseMessages(event.data)) {
+              this.#channels.route(message);
             }
           },
           { signal: connectionListeners.signal },
@@ -401,10 +395,7 @@ class RealtimeClient implements Client {
       connection.addEventListener(
         "message",
         (event: MessageEvent) => {
-          // Before authentication, nothing else is in flight: the server's reply comes alone, as an object.
-          const parsed = parseMessage(event.data);
-
-          if (!Array.isArray(parsed) && parsed?.type === "auth_success") {
+          if (parseMessages(event.data).some((message) => message.type === "auth_success")) {
             resolve();
           }
         },
@@ -498,15 +489,15 @@ class RealtimeClient implements Client {
       connection.addEventListener(
         "message",
         (event: MessageEvent) => {
-          // The server answers `auth` alone, as an object: only `joined` and its presences share an array.
-          const parsed = parseMessage(event.data);
+          // the reply may share a batch with the channels' messages
+          for (const message of parseMessages(event.data)) {
+            if (message.type === "auth_success") {
+              resolve();
+            }
 
-          if (!Array.isArray(parsed) && parsed?.type === "auth_success") {
-            resolve();
-          }
-
-          if (!Array.isArray(parsed) && parsed?.type === "auth_error") {
-            reject(new Error(`the server refused the renewed token with ${parsed.code}`));
+            if (message.type === "auth_error") {
+              reject(new Error(`the server refused the renewed token with ${message.code}`));
+            }
           }
         },
         { signal: controller.signal },
