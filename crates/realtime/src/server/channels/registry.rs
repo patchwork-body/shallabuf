@@ -194,6 +194,7 @@ impl Registry {
     }
 
     /// Adds the connection to the channel, holding its updates until [`Self::start_receiving`].
+    /// Cancelling `drop_connection_token` drops the connection.
     /// A connection already in the channel keeps its entry.
     ///
     /// # Errors
@@ -209,10 +210,12 @@ impl Registry {
         channel_id: &str,
         conn_id: ConnId,
         outbox: Outbox,
+        drop_connection_token: CancellationToken,
     ) -> anyhow::Result<()> {
         let subject = ChannelAddress::new(app_id, channel_id);
         let subscriber = Subscriber {
             outbox,
+            drop_connection_token,
             presence: Presence::default(),
             delivery: Delivery::Holding(Vec::new()),
         };

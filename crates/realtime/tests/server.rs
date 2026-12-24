@@ -290,6 +290,39 @@ async fn member_that_stops_reading_never_holds_up_the_others() {
 }
 
 #[tokio::test]
+async fn reader_that_stops_reading_is_dropped_once_outbox_is_full() {
+    // far more than the socket buffers and a 2-message outbox take: about 30 MiB in all
+    const UPDATES: usize = 500;
+
+    let server = TestServer::start_with(&[("SERVER_MAX_OUTBOX_MESSAGES", "2")]).await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+
+    let padding = "x".repeat(60 * 1024);
+
+    for n in 0..UPDATES {
+        server
+            .publish(
+                CANVAS_SUBJECT,
+                &format!(r#"{{"n":{n},"padding":"{padding}"}}"#),
+            )
+            .await;
+    }
+
+    // dropped well before its socket's send timeout:
+    // if it were still a member, the channel would keep its subscription
+    let started = Instant::now();
+    server.wait_for_subscriptions(CANVAS_SUBJECT, 0).await;
+    assert!(
+        started.elapsed() < server.config.server.send_timeout(),
+        "dropped only by the send timeout, after {:?}",
+        started.elapsed()
+    );
+
+    drop(ws);
+}
+
+#[tokio::test]
 async fn presence_set_gets_no_reply() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;

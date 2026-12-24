@@ -7,12 +7,13 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::Utf8Bytes;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{ChannelAddress, registry::WritePresenceError};
 use crate::server::{
     connection::ConnId,
-    outbox::{Outbox, SendError},
+    outbox::{Outbox, PushError},
 };
 
 /// A connection's own state in a channel, from its `join` until it leaves.
@@ -115,6 +116,10 @@ impl Presence {
 #[derive(Debug)]
 pub(super) struct Subscriber {
     pub(super) outbox: Outbox,
+
+    /// The connection's own: cancelling it drops the connection, in every channel it's in.
+    pub(super) drop_connection_token: CancellationToken,
+
     pub(super) presence: Presence,
     pub(super) delivery: Delivery,
 }
@@ -125,7 +130,7 @@ pub(super) enum Delivery {
     /// Collects arrived updates until `Live`.
     Holding(Vec<Utf8Bytes>),
 
-    /// Holding has more arrived messages than the outbox can hold.
+    /// More updates arrived than the outbox holds, held or live: the connection is being dropped.
     Overflowed,
 
     /// Updates go straight to its outbox.
@@ -162,20 +167,18 @@ impl Subscribers {
                 Delivery::Holding(held) if held.len() < subscriber.outbox.max_capacity() => {
                     held.push(text.clone());
                 }
-                Delivery::Holding(_) => {
-                    debug!(%subject, "too many updates arrived behind a snapshot: dropping the connection");
-                    subscriber.delivery = Delivery::Overflowed;
-                }
+                Delivery::Holding(_) => subscriber.delivery = Delivery::Overflowed,
                 Delivery::Overflowed => {}
                 Delivery::Live => {
-                    // a skipped update would leave the client out of sync:
-                    // try to resubscribe the connection to the channel with a fresh snapshot
+                    // fan-out never waits for one connection: an update that finds its outbox full drops the connection,
+                    // since skipping it would leave the client out of sync without knowing it
                     if matches!(
                         subscriber.outbox.try_send_serialized(text.clone()),
-                        Err(SendError::Full)
+                        Err(PushError::Full)
                     ) {
-                        debug!(%subject, "outbox full: resubscribing to the channel a connection that fell behind");
-                        // TODO: resubscribe here
+                        debug!(%subject, "outbox full: dropping the connection");
+                        subscriber.delivery = Delivery::Overflowed;
+                        subscriber.drop_connection_token.cancel();
                     }
                 }
             }
@@ -203,37 +206,33 @@ impl Subscribers {
             loop {
                 let mut members = self.lock().await;
 
-                let next =
-                    members
-                        .get_mut(conn_id)
-                        .map(|subscriber| match &mut subscriber.delivery {
-                            Delivery::Holding(held) if held.is_empty() => {
-                                subscriber.delivery = Delivery::Live;
-                                Ok(None)
-                            }
-                            Delivery::Holding(held) => {
-                                Ok(Some((subscriber.outbox.clone(), std::mem::take(held))))
-                            }
-                            Delivery::Overflowed => Err(anyhow!(
-                                "more updates arrived behind the snapshot than the outbox holds"
-                            )),
-                            Delivery::Live => Ok(None),
-                        });
-
-                drop(members);
-
-                // gone, live, or nothing held
-                let Some((outbox, held)) = next.transpose()?.flatten() else {
+                // left the channel
+                let Some(subscriber) = members.get_mut(conn_id) else {
                     return Ok(());
                 };
 
+                let held = match &mut subscriber.delivery {
+                    Delivery::Holding(held) if held.is_empty() => {
+                        subscriber.delivery = Delivery::Live;
+                        return Ok(());
+                    }
+                    Delivery::Holding(held) => std::mem::take(held),
+                    Delivery::Overflowed => {
+                        return Err(anyhow!(
+                            "more updates arrived behind the snapshot than the outbox holds"
+                        ));
+                    }
+                    Delivery::Live => return Ok(()),
+                };
+
+                let outbox = subscriber.outbox.clone();
+                drop(members);
+
                 // outside the lock: waiting for room here would hold up fan-out to the channel's other members
-                for text in held {
-                    outbox
-                        .send_serialized(text)
-                        .await
-                        .context("queueing updates held behind the snapshot")?;
-                }
+                outbox
+                    .send_all_serialized(held)
+                    .await
+                    .context("queueing updates held behind the snapshot")?;
             }
         })
         .await
@@ -247,6 +246,7 @@ mod tests {
 
     use serde_json::{Value, json, value::RawValue};
     use tokio::time::error::Elapsed;
+    use tokio_util::sync::CancellationToken;
 
     use super::{Delivery, Presence, Subscriber, Subscribers, WritePresenceError};
     use crate::server::{
@@ -264,6 +264,7 @@ mod tests {
         let conn_id = ConnId::new();
         let subscriber = Subscriber {
             outbox,
+            drop_connection_token: CancellationToken::new(),
             presence: Presence::default(),
             delivery: Delivery::Holding(held.iter().map(|&text| text.into()).collect()),
         };
@@ -296,15 +297,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_connection_gets_updates_in_outbox_and_misses_them_when_full() {
+    async fn live_update_finding_outbox_full_drops_connection() {
         let (outbox, mut inbox) = outbox::channel(1, MAX_MESSAGE_BYTES, WAIT);
         let (conn_id, subscribers) = holding(outbox, &[]);
         subscribers.lock().await.get_mut(&conn_id).unwrap().delivery = Delivery::Live;
 
         subscribers.deliver(&"1".into(), None, &canvas()).await;
-        subscribers.deliver(&"2".into(), None, &canvas()).await;
+        assert!(
+            !subscribers.lock().await[&conn_id]
+                .drop_connection_token
+                .is_cancelled()
+        );
 
+        subscribers.deliver(&"2".into(), None, &canvas()).await;
+        let members = subscribers.lock().await;
+        assert!(members[&conn_id].drop_connection_token.is_cancelled());
+        assert!(matches!(members[&conn_id].delivery, Delivery::Overflowed));
+        drop(members);
+
+        // nothing more goes to a connection being dropped, even once its outbox has room
         assert_eq!(inbox.recv().await.unwrap().as_str(), "1");
+        subscribers.deliver(&"3".into(), None, &canvas()).await;
         assert!(inbox.try_recv().is_err());
     }
 
@@ -322,6 +335,7 @@ mod tests {
                 other,
                 Subscriber {
                     outbox: other_outbox,
+                    drop_connection_token: CancellationToken::new(),
                     presence: Presence::default(),
                     delivery: Delivery::Live,
                 },

@@ -124,9 +124,15 @@ async fn reader_loop(
     let mut last_msg_received_at = Instant::now();
     let deadline = Instant::now() + config.waiting_room_timeout();
 
+    // Drops current connection
+    let drop_connection_token = CancellationToken::new();
+
     loop {
         tokio::select! {
             () = shutdown_token.cancelled() => break Exit::restart(),
+            () = drop_connection_token.cancelled() => {
+                break Exit::Drop(anyhow!("an update found the outbox full: the client reads too slowly"))
+            }
             () = tokio::time::sleep_until(last_msg_received_at + config.peer_timeout()) => {
                 break Exit::Drop(anyhow!("peer timed out, no data or pong"))
             }
@@ -157,13 +163,13 @@ async fn reader_loop(
                     Err(exit) => break exit,
                 };
 
-                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox, &drop_connection_token);
                 if let Err(exit) = router::route(msg, &mut ctx).await {
                     break exit;
                 }
             }
             Some(keys) = keyring.changed() => {
-                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox);
+                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox, &drop_connection_token);
 
                 if let Err(e) = router::keys_changed(&mut ctx, &keys).await {
                     break e;

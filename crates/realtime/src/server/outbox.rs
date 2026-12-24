@@ -30,7 +30,7 @@ pub(super) fn channel(
 
 /// Why a message didn't join the outbox.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum SendError {
+pub(super) enum PushError {
     #[error("the outbox has no room")]
     Full,
 
@@ -70,7 +70,7 @@ impl Outbox {
     /// - `msg` is over the size limit;
     /// - the outbox has no room within its wait;
     /// - the connection has ended;
-    pub(super) async fn send(&self, msg: &ServerMessage) -> Result<(), SendError> {
+    pub(super) async fn send(&self, msg: &ServerMessage) -> Result<(), PushError> {
         self.send_serialized(serialize(msg)?).await
     }
 
@@ -84,21 +84,36 @@ impl Outbox {
     /// - a message is over the size limit, before any of them is queued;
     /// - the outbox has no room for all of them within its wait;
     /// - the connection has ended;
-    pub(super) async fn send_all(&self, msgs: &[ServerMessage]) -> Result<(), SendError> {
+    pub(super) async fn send_all(&self, msgs: &[ServerMessage]) -> Result<(), PushError> {
+        let serialized = msgs.iter().map(serialize).collect::<Result<Vec<_>, _>>()?;
+
+        self.send_all_serialized(serialized).await
+    }
+
+    /// Queues already serialized messages in order, waiting for room up to the outbox's wait for all of them.
+    /// They may be more than the outbox holds: the writer makes room as the socket takes earlier ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - a message is over the size limit, before any of them is queued;
+    /// - the outbox has no room for all of them within its wait;
+    /// - the connection has ended;
+    pub(super) async fn send_all_serialized(&self, msgs: Vec<Utf8Bytes>) -> Result<(), PushError> {
         let serialized = msgs
-            .iter()
-            .map(|msg| self.within_limit(serialize(msg)?))
+            .into_iter()
+            .map(|msg| self.within_limit(msg))
             .collect::<Result<Vec<_>, _>>()?;
 
         timeout(self.wait, async {
             for msg in serialized {
-                self.tx.send(msg).await.map_err(|_| SendError::Closed)?;
+                self.tx.send(msg).await.map_err(|_| PushError::Closed)?;
             }
 
             Ok(())
         })
         .await
-        .map_err(|_| SendError::TimedOut)?
+        .map_err(|_| PushError::TimedOut)?
     }
 
     /// Queues an already serialized message, waiting for room up to the outbox's wait.
@@ -109,13 +124,13 @@ impl Outbox {
     /// - `serialized` is over the size limit;
     /// - the outbox has no room within its wait;
     /// - the connection has ended;
-    pub(super) async fn send_serialized(&self, serialized: Utf8Bytes) -> Result<(), SendError> {
+    pub(super) async fn send_serialized(&self, serialized: Utf8Bytes) -> Result<(), PushError> {
         let serialized = self.within_limit(serialized)?;
 
         timeout(self.wait, self.tx.send(serialized))
             .await
-            .map_err(|_| SendError::TimedOut)?
-            .map_err(|_| SendError::Closed)
+            .map_err(|_| PushError::TimedOut)?
+            .map_err(|_| PushError::Closed)
     }
 
     /// Queues an already serialized message if there's room, without waiting.
@@ -126,12 +141,12 @@ impl Outbox {
     /// - `serialized` is over the size limit;
     /// - the outbox is full;
     /// - the connection has ended;
-    pub(super) fn try_send_serialized(&self, serialized: Utf8Bytes) -> Result<(), SendError> {
+    pub(super) fn try_send_serialized(&self, serialized: Utf8Bytes) -> Result<(), PushError> {
         self.tx
             .try_send(self.within_limit(serialized)?)
             .map_err(|e| match e {
-                TrySendError::Full(_) => SendError::Full,
-                TrySendError::Closed(_) => SendError::Closed,
+                TrySendError::Full(_) => PushError::Full,
+                TrySendError::Closed(_) => PushError::Closed,
             })
     }
 
@@ -141,9 +156,9 @@ impl Outbox {
     }
 
     /// `serialized`, if it's within the size limit.
-    fn within_limit(&self, serialized: Utf8Bytes) -> Result<Utf8Bytes, SendError> {
+    fn within_limit(&self, serialized: Utf8Bytes) -> Result<Utf8Bytes, PushError> {
         if serialized.len() > self.max_message_bytes {
-            return Err(SendError::TooLarge {
+            return Err(PushError::TooLarge {
                 size: serialized.len(),
                 max: self.max_message_bytes,
             });
@@ -153,10 +168,10 @@ impl Outbox {
     }
 }
 
-fn serialize(msg: &ServerMessage) -> Result<Utf8Bytes, SendError> {
+fn serialize(msg: &ServerMessage) -> Result<Utf8Bytes, PushError> {
     serde_json::to_string(msg)
         .map(Utf8Bytes::from)
-        .map_err(SendError::Unserializable)
+        .map_err(PushError::Unserializable)
 }
 
 #[cfg(test)]
@@ -165,7 +180,7 @@ mod tests {
 
     use protocol::ServerMessage;
 
-    use super::{SendError, channel};
+    use super::{PushError, channel};
 
     const MAX_MESSAGE_BYTES: usize = 64;
 
@@ -176,7 +191,7 @@ mod tests {
         assert!(outbox.try_send_serialized("a".into()).is_ok());
         assert!(matches!(
             outbox.try_send_serialized("b".into()),
-            Err(SendError::Full)
+            Err(PushError::Full)
         ));
     }
 
@@ -199,7 +214,7 @@ mod tests {
 
         assert!(matches!(
             outbox.send_serialized("b".into()).await,
-            Err(SendError::TimedOut)
+            Err(PushError::TimedOut)
         ));
     }
 
@@ -249,7 +264,7 @@ mod tests {
 
         assert!(matches!(
             outbox.send_all(&msgs).await,
-            Err(SendError::TimedOut)
+            Err(PushError::TimedOut)
         ));
     }
 
@@ -260,7 +275,7 @@ mod tests {
 
         assert!(matches!(
             outbox.try_send_serialized("a".into()),
-            Err(SendError::Closed)
+            Err(PushError::Closed)
         ));
     }
 
@@ -271,11 +286,11 @@ mod tests {
 
         assert!(matches!(
             outbox.try_send_serialized(over.clone().into()),
-            Err(SendError::TooLarge { .. })
+            Err(PushError::TooLarge { .. })
         ));
         assert!(matches!(
             outbox.send_serialized(over.into()).await,
-            Err(SendError::TooLarge { .. })
+            Err(PushError::TooLarge { .. })
         ));
         assert!(inbox.try_recv().is_err());
     }
@@ -293,7 +308,7 @@ mod tests {
 
         assert!(matches!(
             outbox.send_all(&msgs).await,
-            Err(SendError::TooLarge { .. })
+            Err(PushError::TooLarge { .. })
         ));
         assert!(inbox.try_recv().is_err());
     }
