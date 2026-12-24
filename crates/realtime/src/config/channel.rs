@@ -1,8 +1,20 @@
-use std::{convert::Infallible, num::NonZeroUsize};
+use std::{num::NonZeroUsize, time::Duration};
 
 use serde::Deserialize;
+use thiserror::Error;
 
-use cfg::Validate;
+use cfg::{NonZeroDuration, Validate};
+
+/// The fewest heartbeats a TTL spans, so one late heartbeat expires nothing.
+const MIN_HEARTBEATS_PER_TTL: u32 = 3;
+
+#[derive(Error, Debug, PartialEq, Eq)]
+pub enum ChannelConfigError {
+    #[error(
+        "CHANNEL_HEARTBEAT_TTL_SECS ({ttl:?}) must be at least {MIN_HEARTBEATS_PER_TTL} times CHANNEL_HEARTBEAT_INTERVAL_SECS ({interval:?})"
+    )]
+    HeartbeatTtlTooShort { ttl: Duration, interval: Duration },
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ChannelConfig {
@@ -27,6 +39,20 @@ pub struct ChannelConfig {
     /// so they aren't refused outright once the channel is full.
     #[serde(rename = "state_leeway_kib", deserialize_with = "cfg::deserialize_kib")]
     state_leeway_bytes: NonZeroUsize, // CHANNEL_STATE_LEEWAY_KIB
+
+    /// How often a node sends each channel's heartbeat
+    #[serde(
+        rename = "heartbeat_interval_secs",
+        deserialize_with = "cfg::deserialize_secs"
+    )]
+    heartbeat_interval: NonZeroDuration, // CHANNEL_HEARTBEAT_INTERVAL_SECS
+
+    /// For how long data can outlive the last heartbeat
+    #[serde(
+        rename = "heartbeat_ttl_secs",
+        deserialize_with = "cfg::deserialize_secs"
+    )]
+    heartbeat_ttl: NonZeroDuration, // CHANNEL_HEARTBEAT_TTL_SECS
 }
 
 impl ChannelConfig {
@@ -45,19 +71,35 @@ impl ChannelConfig {
     pub const fn state_leeway_bytes(&self) -> usize {
         self.state_leeway_bytes.get()
     }
+
+    pub const fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval.get()
+    }
+
+    pub const fn heartbeat_ttl(&self) -> Duration {
+        self.heartbeat_ttl.get()
+    }
 }
 
 impl Validate for ChannelConfig {
-    type Error = Infallible;
+    type Error = ChannelConfigError;
 
     fn validate(&self) -> Result<(), Self::Error> {
-        Ok(())
+        let ttl = self.heartbeat_ttl();
+        let interval = self.heartbeat_interval();
+
+        match interval.checked_mul(MIN_HEARTBEATS_PER_TTL) {
+            Some(least) if ttl >= least => Ok(()),
+            _ => Err(ChannelConfigError::HeartbeatTtlTooShort { ttl, interval }),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ChannelConfig;
+    use std::time::Duration;
+
+    use super::{ChannelConfig, ChannelConfigError};
     use cfg::load_config;
 
     const VARS: [&str; 4] = [
@@ -65,6 +107,11 @@ mod tests {
         "CHANNEL_MAX_LISTENERS",
         "CHANNEL_MAX_TOTAL_STATE_KIB",
         "CHANNEL_STATE_LEEWAY_KIB",
+    ];
+
+    const HEARTBEAT_VARS: [&str; 2] = [
+        "CHANNEL_HEARTBEAT_INTERVAL_SECS",
+        "CHANNEL_HEARTBEAT_TTL_SECS",
     ];
 
     fn create_config(overrides: &[(&str, &str)]) -> anyhow::Result<ChannelConfig> {
@@ -121,6 +168,70 @@ mod tests {
     #[test]
     fn requires_every_ceiling() {
         for var in VARS {
+            let result = testkit::with_test_env!(&[], || {
+                temp_env::with_var_unset(var, || load_config::<ChannelConfig>("CHANNEL"))
+            });
+
+            assert!(result.is_err(), "loaded without {var}");
+        }
+    }
+
+    #[test]
+    fn reads_heartbeat_interval_and_ttl() {
+        let config = create_config(&[
+            ("CHANNEL_HEARTBEAT_INTERVAL_SECS", "10"),
+            ("CHANNEL_HEARTBEAT_TTL_SECS", "30"),
+        ])
+        .unwrap();
+
+        assert_eq!(config.heartbeat_interval(), Duration::from_secs(10));
+        assert_eq!(config.heartbeat_ttl(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn accepts_ttl_of_exactly_three_heartbeats() {
+        assert!(
+            create_config(&[
+                ("CHANNEL_HEARTBEAT_INTERVAL_SECS", "0.2"),
+                ("CHANNEL_HEARTBEAT_TTL_SECS", "0.6"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_ttl_shorter_than_three_heartbeats() {
+        let err = create_config(&[
+            ("CHANNEL_HEARTBEAT_INTERVAL_SECS", "10"),
+            ("CHANNEL_HEARTBEAT_TTL_SECS", "29"),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<ChannelConfigError>(),
+            Some(&ChannelConfigError::HeartbeatTtlTooShort {
+                ttl: Duration::from_secs(29),
+                interval: Duration::from_secs(10),
+            }),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn rejects_heartbeat_durations_that_are_not_positive() {
+        for var in HEARTBEAT_VARS {
+            for value in ["0", "-1", "ten"] {
+                assert!(
+                    create_config(&[(var, value)]).is_err(),
+                    "{var}={value}: expected an error"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn requires_heartbeat_interval_and_ttl() {
+        for var in HEARTBEAT_VARS {
             let result = testkit::with_test_env!(&[], || {
                 temp_env::with_var_unset(var, || load_config::<ChannelConfig>("CHANNEL"))
             });
