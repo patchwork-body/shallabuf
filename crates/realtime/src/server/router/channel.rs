@@ -55,7 +55,13 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     }
 
     ctx.registry
-        .join(session.app_id(), &id, *conn_id, ctx.outbox.clone())
+        .join(
+            session.app_id(),
+            &id,
+            *conn_id,
+            ctx.outbox.clone(),
+            ctx.drop_connection_token.clone(),
+        )
         .await
         // NATS failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
         .map_err(|e| Exit::Drop(e.context("joining a channel")))?;

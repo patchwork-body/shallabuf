@@ -4,6 +4,7 @@ mod channel;
 use anyhow::anyhow;
 use jose::verifying::KeySet;
 use protocol::{ClientMessage, ServerMessage, StatusCode};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
@@ -37,6 +38,9 @@ pub(super) struct Ctx<'a> {
 
     /// Where replies wait to be sent to the client.
     pub(super) outbox: &'a Outbox,
+
+    /// Cancelled to drop the connection from outside its task.
+    pub(super) drop_connection_token: &'a CancellationToken,
 }
 
 impl<'a> Ctx<'a> {
@@ -45,12 +49,14 @@ impl<'a> Ctx<'a> {
         keyring: &'a Keyring,
         registry: &'a Registry,
         outbox: &'a Outbox,
+        drop_connection_token: &'a CancellationToken,
     ) -> Self {
         Self {
             auth_state,
             keyring,
             registry,
             outbox,
+            drop_connection_token,
         }
     }
 }
