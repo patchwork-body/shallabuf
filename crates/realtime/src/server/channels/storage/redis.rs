@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fmt, time::Duration};
 
 use ::redis::{
-    AsyncCommands, Client, RedisResult,
+    AsyncCommands, Client, HashFieldExpirationOptions, RedisResult, SetExpiry,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
 use anyhow::Context;
@@ -11,19 +11,21 @@ use tracing::{info, warn};
 
 use super::{Presence, PresenceRecord, PresenceStorage};
 use crate::{
-    config::RedisConfig,
+    config::Config,
     server::{channels::ChannelAddress, connection::ConnId},
 };
 
 pub struct RedisStorage {
     redis: ConnectionManager,
     timeout: Duration,
+    presence_ttl_ms: u64,
 }
 
 impl RedisStorage {
     /// Connects to Redis, retrying until it answers, for at most the configured connect timeout.
     /// Failing is meant to be fatal.
     ///
+    /// Every presence it stores expires after the channels' heartbeat TTL unless renewed.
     /// Once connected, the connection manager reconnects on its own whenever the connection drops.
     ///
     /// # Errors
@@ -32,13 +34,13 @@ impl RedisStorage {
     /// - the Redis URL can't be used;
     /// - Redis refuses every attempt to connect;
     /// - Redis doesn't answer within the connect timeout;
-    pub async fn connect(config: &RedisConfig) -> anyhow::Result<Self> {
-        let client = Client::open(config.url()).context("opening the Redis client")?;
+    pub async fn connect(config: &Config) -> anyhow::Result<Self> {
+        let client = Client::open(config.redis.url()).context("opening the Redis client")?;
         let manager_config =
-            ConnectionManagerConfig::new().set_connection_timeout(config.connect_timeout());
+            ConnectionManagerConfig::new().set_connection_timeout(config.redis.connect_timeout());
 
         let redis = timeout(
-            config.connect_timeout(),
+            config.redis.connect_timeout(),
             ConnectionManager::new_with_config(client, manager_config),
         )
         .await
@@ -47,9 +49,15 @@ impl RedisStorage {
 
         info!("connected to Redis");
 
+        // whole milliseconds, at least 1: Redis refuses an expiry of 0
+        let presence_ttl_ms = u64::try_from(config.channel.heartbeat_ttl().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+
         Ok(Self {
             redis,
-            timeout: config.timeout(),
+            timeout: config.redis.timeout(),
+            presence_ttl_ms,
         })
     }
 
@@ -72,6 +80,7 @@ impl fmt::Debug for RedisStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RedisStorage")
             .field("timeout", &self.timeout)
+            .field("presence_ttl_ms", &self.presence_ttl_ms)
             .finish_non_exhaustive()
     }
 }
@@ -85,11 +94,17 @@ impl PresenceStorage for RedisStorage {
         record: &PresenceRecord,
     ) -> anyhow::Result<()> {
         let record = serde_json::to_string(record).context("serializing the presence")?;
+        let expiration = HashFieldExpirationOptions::default()
+            .set_expiration(SetExpiry::PX(self.presence_ttl_ms));
         let mut redis = self.redis.clone();
 
         self.bounded(
-            &format!("HSET {channel}"),
-            redis.hset::<_, _, _, ()>(channel.as_str(), conn_id.to_string(), record),
+            &format!("HSETEX {channel}"),
+            redis.hset_ex::<_, _, _, ()>(
+                channel.as_str(),
+                &expiration,
+                &[(conn_id.to_string(), record)],
+            ),
         )
         .await
     }

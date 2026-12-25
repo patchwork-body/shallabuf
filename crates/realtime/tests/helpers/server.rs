@@ -1,4 +1,3 @@
-use ::redis::AsyncCommands;
 use anyhow::{Context, Error};
 use async_nats::connection::State;
 use futures_util::{SinkExt, StreamExt};
@@ -34,7 +33,7 @@ pub(crate) struct TestServer {
     pub config: &'static Config,
     pub shutdown: CancellationToken,
     pub handle: JoinHandle<Result<(), Error>>,
-    pub redis: Option<TestRedis>,
+    redis: Option<TestRedis>,
 
     /// Signs the tokens the node accepts: its JWK is the one the node fetched.
     signing_key: SigningKey,
@@ -81,7 +80,7 @@ impl TestServer {
 
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
-        let storage = Arc::new(RedisStorage::connect(&config.redis).await.unwrap());
+        let storage = Arc::new(RedisStorage::connect(config).await.unwrap());
         let bus = Bus::new(nats, &config.nats);
         let registry = Registry::new(bus, storage, config, shutdown.clone());
 
@@ -101,6 +100,15 @@ impl TestServer {
             nats_client,
             redis: Some(redis_server),
         }
+    }
+
+    /// Stops the node's Redis and removes it, returning once it's gone.
+    pub(crate) async fn remove_redis(&mut self) {
+        self.redis
+            .take()
+            .expect("Redis already removed")
+            .remove()
+            .await;
     }
 
     /// Stops the node's NATS and removes it, returning once the node's client has noticed.
@@ -123,37 +131,22 @@ impl TestServer {
 
     /// The presences Redis holds for the test app's channel `channel_id`, by connection id.
     pub(crate) async fn stored_presences(&self, channel_id: &str) -> HashMap<String, Value> {
-        let url = &self.redis.as_ref().expect("Redis was removed").url;
-        let mut redis = ::redis::Client::open(url.as_str())
-            .unwrap()
-            .get_multiplexed_async_connection()
+        self.redis()
+            .hash(&presence_key(channel_id))
             .await
-            .unwrap();
-
-        let hash: HashMap<String, String> =
-            redis.hgetall(format!("ch.app.{channel_id}")).await.unwrap();
-
-        hash.into_iter()
+            .into_iter()
             .map(|(conn_id, presence)| (conn_id, serde_json::from_str(&presence).unwrap()))
             .collect()
     }
 
-    /// Holds every Redis client's commands for `duration`, the node's included.
-    pub(crate) async fn pause_redis(&self, duration: Duration) {
-        let url = &self.redis.as_ref().expect("Redis was removed").url;
-        let mut redis = ::redis::Client::open(url.as_str())
-            .unwrap()
-            .get_multiplexed_async_connection()
-            .await
-            .unwrap();
+    /// How long each presence of the test app's channel `channel_id` has left, by connection id.
+    pub(crate) async fn presence_ttls(&self, channel_id: &str) -> HashMap<String, Duration> {
+        self.redis().field_ttls(&presence_key(channel_id)).await
+    }
 
-        ::redis::cmd("CLIENT")
-            .arg("PAUSE")
-            .arg(duration.as_millis().to_string())
-            .arg("ALL")
-            .query_async::<()>(&mut redis)
-            .await
-            .unwrap();
+    /// The node's Redis, for what tests read from it or make it do.
+    pub(crate) fn redis(&self) -> &TestRedis {
+        self.redis.as_ref().expect("Redis was removed")
     }
 
     /// Publishes `payload` on `subject` as another node would, returning once it's sent.
@@ -241,6 +234,11 @@ impl TestServer {
 }
 
 /// The next message from the node, past any pings.
+/// The Redis key of the test app's channel `channel_id`, holding its presences.
+fn presence_key(channel_id: &str) -> String {
+    format!("ch.app.{channel_id}")
+}
+
 async fn next_reply(ws: &mut Client) -> Message {
     timeout(REPLY_TIMEOUT, async {
         loop {
