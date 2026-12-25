@@ -38,7 +38,7 @@ pub(crate) struct TestServer {
     /// Signs the tokens the node accepts: its JWK is the one the node fetched.
     signing_key: SigningKey,
 
-    nats: Option<TestNats>,
+    pub(crate) nats: Option<TestNats>,
     nats_client: async_nats::Client,
 }
 

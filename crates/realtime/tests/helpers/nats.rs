@@ -10,7 +10,7 @@ const PORT: u16 = 4222;
 const MONITOR_PORT: u16 = 8222;
 
 pub(crate) struct TestNats {
-    container: ContainerAsync<Nats>,
+    pub(crate) container: ContainerAsync<Nats>,
 
     /// `nats://host:port`. The forwarded port may refuse clients for a moment after it starts.
     pub(crate) url: String,

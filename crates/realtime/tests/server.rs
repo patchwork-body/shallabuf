@@ -121,6 +121,40 @@ async fn join_replies_with_the_channel_id() {
 }
 
 #[tokio::test]
+async fn join_times_out_when_nats_cannot_process_subscription() {
+    let server = TestServer::start_with(&[("NATS_SUBSCRIBE_TIMEOUT_SECS", "0.5")]).await;
+    let mut ws = client(&server).await;
+    let nats = &server.nats.as_ref().unwrap().container;
+
+    // The socket still accepts writes while the server cannot answer PING.
+    nats.pause().await.unwrap();
+    ws.send(to_message(&ClientMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+
+    ws.assert_dropped().await;
+    nats.unpause().await.unwrap();
+}
+
+#[tokio::test]
+async fn update_from_another_node_immediately_after_joined_arrives() {
+    let server = TestServer::start().await;
+    let mut ws = client(&server).await;
+
+    // A separate connection can publish before NATS processes the subscriber's commands.
+    let publisher = async_nats::connect(server.config.nats.url()).await.unwrap();
+
+    ws.join(CANVAS).await;
+    publisher
+        .publish(CANVAS_SUBJECT, r#"{"n":1}"#.into())
+        .await
+        .unwrap();
+
+    assert_eq!(ws.next().await, Message::text(r#"{"n":1}"#));
+}
+
+#[tokio::test]
 async fn joining_a_new_channel_while_nats_is_away_fails_at_once() {
     // long enough that a join waiting for NATS can't be mistaken for one that failed at once
     let mut server = TestServer::start_with(&[("NATS_SUBSCRIBE_TIMEOUT_SECS", "30")]).await;
