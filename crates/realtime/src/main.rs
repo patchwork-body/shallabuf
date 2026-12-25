@@ -47,7 +47,7 @@ async fn run() -> anyhow::Result<()> {
     let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
     let (nats, nats_events) = nats::connect(&config.nats).await?;
     let nats_watcher = nats::ConnectionWatcher::new(nats_events);
-    let storage = Arc::new(RedisStorage::connect(&config.redis).await?);
+    let storage = Arc::new(RedisStorage::connect(config).await?);
     let bus = Bus::new(nats, &config.nats);
     let keyring = refresh_loop.keyring();
 

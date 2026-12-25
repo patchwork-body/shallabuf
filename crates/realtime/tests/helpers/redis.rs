@@ -1,5 +1,6 @@
-use std::fmt;
+use std::{collections::HashMap, fmt, time::Duration};
 
+use ::redis::{AsyncCommands, IntegerReplyOrNoOp, aio::MultiplexedConnection};
 use testcontainers_modules::{
     redis::{REDIS_PORT, Redis},
     testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
@@ -33,6 +34,58 @@ impl TestRedis {
     #[allow(dead_code, reason = "only the server tests remove Redis")]
     pub(crate) async fn remove(self) {
         self.container.rm().await.unwrap();
+    }
+}
+
+#[allow(dead_code, reason = "only the server tests inspect Redis")]
+impl TestRedis {
+    /// Every field of the hash `key`, by field.
+    pub(crate) async fn hash(&self, key: &str) -> HashMap<String, String> {
+        self.connection().await.hgetall(key).await.unwrap()
+    }
+
+    /// How long each field of the hash `key` has left, by field.
+    /// A field that expires while it's read is left out, and a field with no TTL fails the test.
+    pub(crate) async fn field_ttls(&self, key: &str) -> HashMap<String, Duration> {
+        let mut redis = self.connection().await;
+        let fields: Vec<String> = redis.hkeys(key).await.unwrap();
+
+        if fields.is_empty() {
+            return HashMap::new();
+        }
+
+        let ttls: Vec<IntegerReplyOrNoOp> = redis.hpttl(key, &fields).await.unwrap();
+
+        fields
+            .into_iter()
+            .zip(ttls)
+            .filter_map(|(field, ttl)| match ttl {
+                IntegerReplyOrNoOp::IntegerReply(ms) => {
+                    Some((field, Duration::from_millis(ms as u64)))
+                }
+                IntegerReplyOrNoOp::NotExists => None,
+                IntegerReplyOrNoOp::ExistsButNotRelevant => panic!("{key} {field} has no TTL"),
+            })
+            .collect()
+    }
+
+    /// Holds every client's commands for `duration`, the node's included.
+    pub(crate) async fn pause(&self, duration: Duration) {
+        ::redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(duration.as_millis().to_string())
+            .arg("ALL")
+            .query_async::<()>(&mut self.connection().await)
+            .await
+            .unwrap();
+    }
+
+    async fn connection(&self) -> MultiplexedConnection {
+        ::redis::Client::open(self.url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
     }
 }
 

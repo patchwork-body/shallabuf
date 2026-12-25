@@ -334,6 +334,32 @@ async fn presence_set_gets_no_reply() {
 }
 
 #[tokio::test]
+async fn presence_set_and_patched_is_stored_with_heartbeat_ttl() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+    let ttl = server.config.channel.heartbeat_ttl();
+
+    alice.set_presence(&canvas, json!({"x": 1})).await;
+    // stored before it's published: once bob has it, Redis holds it
+    bob.next().await;
+
+    let ttls = server.presence_ttls(&canvas).await;
+    assert_eq!(ttls.len(), 1, "{ttls:?}");
+    assert!(ttls.values().all(|left| *left <= ttl), "{ttls:?}");
+
+    // a patch is stored in full, and carries the TTL too
+    alice.patch_presence(&canvas, json!({"x": 2})).await;
+    bob.next().await;
+
+    let ttls = server.presence_ttls(&canvas).await;
+    assert_eq!(ttls.len(), 1, "{ttls:?}");
+    assert!(ttls.values().all(|left| *left <= ttl), "{ttls:?}");
+}
+
+#[tokio::test]
 async fn set_presence_message_sent_to_every_member_but_its_sender() {
     let server = TestServer::start().await;
     let mut alice = client(&server).await;
@@ -535,7 +561,7 @@ async fn updates_queued_before_a_reply_come_before_it() {
     ws.join(CANVAS).await;
 
     // holds the node in reading the board's presences, while the canvas update waits in the outbox
-    server.pause_redis(Duration::from_secs(1)).await;
+    server.redis().pause(Duration::from_secs(1)).await;
     ws.send(to_message(&ClientMessage::Join {
         channel: "board:7".to_owned(),
     }))
@@ -561,7 +587,7 @@ async fn updates_published_while_snapshot_is_read_follow_it() {
     let mut bob = client(&server).await;
 
     // holds the node's read of the snapshot, with bob already in the channel
-    server.pause_redis(Duration::from_secs(1)).await;
+    server.redis().pause(Duration::from_secs(1)).await;
     bob.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
@@ -591,7 +617,7 @@ async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
     let mut ws = client(&server).await;
 
     // holds the node's read of the snapshot, with the connection already in the channel
-    server.pause_redis(Duration::from_secs(1)).await;
+    server.redis().pause(Duration::from_secs(1)).await;
     ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
@@ -721,10 +747,10 @@ async fn presences_are_batched_within_outgoing_cap() {
 
 #[tokio::test]
 async fn joining_while_redis_is_away_drops_the_connection() {
-    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
+    let mut server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
 
-    server.redis.unwrap().remove().await;
+    server.remove_redis().await;
     ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
@@ -768,12 +794,14 @@ async fn closing_a_connection_deletes_its_presences() {
     let board = ws.join("board:7").await;
     ws.set_presence(&canvas, json!({"n": 1})).await;
     ws.set_presence(&board, json!({"n": 1})).await;
+
     // answered only after the writes before it: a connection handles one message at a time
     ws.leave(&format!("{:022}", 0)).await;
     assert_eq!(server.stored_presences(&canvas).await.len(), 1);
     assert_eq!(server.stored_presences(&board).await.len(), 1);
 
     ws.close().await;
+
     // the slot frees once the connection's task ends, after it has left its channels
     server.connect_when_free().await.unwrap();
 
@@ -783,14 +811,14 @@ async fn closing_a_connection_deletes_its_presences() {
 
 #[tokio::test]
 async fn leaving_while_redis_is_away_is_answered_with_left() {
-    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
+    let mut server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
     ws.set_presence(&canvas, json!({"n": 1})).await;
     // answered only after the write before it: a connection handles one message at a time
     ws.leave(&format!("{:022}", 0)).await;
 
-    server.redis.unwrap().remove().await;
+    server.remove_redis().await;
 
     ws.leave(&canvas).await;
 }
@@ -874,11 +902,11 @@ async fn leaving_while_nats_is_away_is_answered_with_left() {
 
 #[tokio::test]
 async fn set_presence_without_redis_drops_connection() {
-    let server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
+    let mut server = TestServer::start_with(&[("REDIS_TIMEOUT_SECS", "1")]).await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
 
-    server.redis.unwrap().remove().await;
+    server.remove_redis().await;
     ws.set_presence(&canvas, json!({"n": 1})).await;
 
     ws.assert_dropped().await;
