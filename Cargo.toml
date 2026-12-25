@@ -111,6 +111,10 @@ libc = "0.2.189"
 temp-env = "0.3"
 testcontainers-modules = { version = "0.15", features = ["postgres", "nats", "redis"] }
 
+# Remove once async-nats exposes Client::rtt (nats-io/nats.rs#1724).
+[patch.crates-io]
+async-nats = { git = "https://github.com/patchwork-body/nats.rs", rev = "a91abbe6f6481274fa895e62caa794c3bcf0a295" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

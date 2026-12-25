@@ -232,9 +232,8 @@ impl Registry {
     /// - the channel has reached its listener cap;
     /// - Redis doesn't say how many listeners the channel has;
     /// - the node isn't connected to NATS;
-    /// - NATS refuses the subscription;
-    /// - the subscription can't be sent to NATS;
-    /// - NATS doesn't answer within the subscribe timeout;
+    /// - the client cannot queue the subscription or complete the round trip;
+    /// - the subscribe timeout expires before the reply arrives;
     /// - Redis doesn't return the channel's presences;
     pub(in crate::server) async fn join(
         &self,

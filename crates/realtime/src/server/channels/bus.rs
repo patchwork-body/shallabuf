@@ -22,15 +22,14 @@ impl Bus {
         Self { client, config }
     }
 
-    /// Subscribes to the channel's subject, and waits until the subscription has been sent to NATS.
+    /// Subscribes to the channel's subject and waits until the connected NATS server processes the request.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - the node isn't connected to NATS;
-    /// - NATS refuses the subscription;
-    /// - the subscription can't be sent to NATS;
-    /// - NATS doesn't answer within the subscribe timeout;
+    /// - the client cannot queue the subscription or complete the round trip;
+    /// - the subscribe timeout expires before the reply arrives.
     pub(in crate::server) async fn subscribe(
         &self,
         address: &ChannelAddress,
@@ -46,12 +45,11 @@ impl Bus {
                 .await
                 .with_context(|| format!("subscribing to {address}"))?;
 
-            // waits until the subscription has been written to the socket,
-            // an update published in between, about one round trip, isn't delivered to this node
-            self.client
-                .flush()
-                .await
-                .with_context(|| format!("sending the subscription to {address}"))?;
+            // NATS processes SUB before the following PING on this connection.
+            // Wait for its PONG before reading the snapshot from Redis.
+            self.client.rtt().await.with_context(|| {
+                format!("waiting for NATS to process the subscription to {address}")
+            })?;
 
             anyhow::Ok(subscription)
         })

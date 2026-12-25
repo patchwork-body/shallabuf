@@ -31,7 +31,7 @@ pub struct NatsConfig {
     )]
     connect_timeout: NonZeroDuration, // NATS_CONNECT_TIMEOUT_SECS
 
-    /// How long subscribing to a channel's subject may take, until it has been sent to NATS.
+    /// How long a subscription may take, including the round trip to NATS.
     #[serde(
         rename = "subscribe_timeout_secs",
         deserialize_with = "cfg::deserialize_secs"
