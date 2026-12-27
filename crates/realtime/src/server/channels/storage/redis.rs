@@ -1,7 +1,8 @@
 use std::{collections::HashMap, fmt, time::Duration};
 
 use ::redis::{
-    AsyncCommands, Client, HashFieldExpirationOptions, RedisResult, SetExpiry,
+    AsyncCommands, Client, ExpireOption, HashFieldExpirationOptions, IntegerReplyOrNoOp,
+    RedisResult, SetExpiry,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
 use anyhow::Context;
@@ -12,7 +13,7 @@ use tracing::{info, warn};
 use super::{Presence, PresenceRecord, PresenceStorage};
 use crate::{
     config::Config,
-    server::{channels::ChannelAddress, connection::ConnId},
+    server::{ConnId, channels::ChannelAddress},
 };
 
 pub struct RedisStorage {
@@ -94,10 +95,13 @@ impl PresenceStorage for RedisStorage {
         record: &PresenceRecord,
     ) -> anyhow::Result<()> {
         let record = serde_json::to_string(record).context("serializing the presence")?;
+
         let expiration = HashFieldExpirationOptions::default()
             .set_expiration(SetExpiry::PX(self.presence_ttl_ms));
+
         let mut redis = self.redis.clone();
 
+        // sets the field's TTL with its value: a presence that changes never waits on a heartbeat
         self.bounded(
             &format!("HSETEX {channel}"),
             redis.hset_ex::<_, _, _, ()>(
@@ -105,6 +109,39 @@ impl PresenceStorage for RedisStorage {
                 &expiration,
                 &[(conn_id.to_string(), record)],
             ),
+        )
+        .await
+    }
+
+    async fn put_many(
+        &self,
+        channel: &ChannelAddress,
+        presences: &[Presence],
+    ) -> anyhow::Result<()> {
+        // Redis refuses `FIELDS 0`
+        if presences.is_empty() {
+            return Ok(());
+        }
+
+        let fields = presences
+            .iter()
+            .map(|presence| {
+                let record =
+                    serde_json::to_string(&presence.record).context("serializing the presence")?;
+
+                Ok((presence.conn_id.to_string(), record))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let expiration = HashFieldExpirationOptions::default()
+            .set_expiration(SetExpiry::PX(self.presence_ttl_ms));
+
+        let mut redis = self.redis.clone();
+
+        // one command for every field, each with a fresh TTL
+        self.bounded(
+            &format!("HSETEX {channel}"),
+            redis.hset_ex::<_, _, _, ()>(channel.as_str(), &expiration, &fields),
         )
         .await
     }
@@ -154,5 +191,38 @@ impl PresenceStorage for RedisStorage {
 
         self.bounded("HDEL", pipe.query_async::<()>(&mut redis))
             .await
+    }
+
+    async fn refresh(
+        &self,
+        channel: &ChannelAddress,
+        conn_ids: &[ConnId],
+    ) -> anyhow::Result<Vec<ConnId>> {
+        // Redis refuses `FIELDS 0`
+        if conn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fields: Vec<String> = conn_ids.iter().map(ToString::to_string).collect();
+        let ttl_ms = i64::try_from(self.presence_ttl_ms).unwrap_or(i64::MAX);
+        let mut redis = self.redis.clone();
+
+        // one reply per field, in the order of `fields`, e.g. `[1, 1, -2]`:
+        // 1 renewed, -2 (`NotExists`) gone from the hash, or the whole hash gone
+        let replies: Vec<IntegerReplyOrNoOp> = self
+            .bounded(
+                &format!("HPEXPIRE {channel}"),
+                redis.hpexpire(channel.as_str(), ttl_ms, ExpireOption::NONE, &fields),
+            )
+            .await?;
+
+        let missing = conn_ids
+            .iter()
+            .zip(replies)
+            .filter(|(_, reply)| matches!(reply, IntegerReplyOrNoOp::NotExists))
+            .map(|(conn_id, _)| *conn_id)
+            .collect();
+
+        Ok(missing)
     }
 }

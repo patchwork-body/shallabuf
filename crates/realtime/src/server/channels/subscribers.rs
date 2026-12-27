@@ -12,7 +12,7 @@ use tracing::debug;
 
 use super::{ChannelAddress, registry::WritePresenceError};
 use crate::server::{
-    connection::ConnId,
+    ConnId,
     outbox::{Outbox, PushError},
 };
 
@@ -23,16 +23,16 @@ pub(super) struct Presence {
     pub(super) epoch: u32,
 
     /// Applied writes so far.
-    pub(super) version: u64,
+    pub(super) revision: u64,
 
     /// A JSON object, serialized; `None` until the first applied write.
     pub(super) value: Option<Box<RawValue>>,
 }
 
 impl Presence {
-    /// Replaces the value with `value`, a JSON object, and increments the version.
+    /// Replaces the value with `value`, a JSON object, and increments the revision.
     pub(super) fn set(&mut self, value: Box<RawValue>) {
-        self.version += 1;
+        self.revision += 1;
         self.value = Some(value);
     }
 
@@ -116,6 +116,9 @@ impl Presence {
 #[derive(Debug)]
 pub(super) struct Subscriber {
     pub(super) outbox: Outbox,
+
+    /// The connection's user, subscriber has to know about it bc we write it to the storage.
+    pub(super) user_id: String,
 
     /// The connection's own: cancelling it drops the connection, in every channel it's in.
     pub(super) drop_connection_token: CancellationToken,
@@ -250,8 +253,8 @@ mod tests {
 
     use super::{Delivery, Presence, Subscriber, Subscribers, WritePresenceError};
     use crate::server::{
+        ConnId,
         channels::ChannelAddress,
-        connection::ConnId,
         outbox::{self, Outbox},
     };
 
@@ -264,6 +267,7 @@ mod tests {
         let conn_id = ConnId::new();
         let subscriber = Subscriber {
             outbox,
+            user_id: "user".to_owned(),
             drop_connection_token: CancellationToken::new(),
             presence: Presence::default(),
             delivery: Delivery::Holding(held.iter().map(|&text| text.into()).collect()),
@@ -335,6 +339,7 @@ mod tests {
                 other,
                 Subscriber {
                     outbox: other_outbox,
+                    user_id: "user".to_owned(),
                     drop_connection_token: CancellationToken::new(),
                     presence: Presence::default(),
                     delivery: Delivery::Live,
@@ -483,7 +488,7 @@ mod tests {
             };
 
             let presence = Presence {
-                version: 1,
+                revision: 1,
                 value: Some(serde_json::value::to_raw_value(&target).unwrap()),
                 ..Presence::default()
             };
@@ -533,7 +538,7 @@ mod tests {
             presence.value.as_deref().map(RawValue::get),
             Some(r#"{"a":1}"#)
         );
-        assert_eq!(presence.version, 1);
+        assert_eq!(presence.revision, 1);
     }
 
     #[test]
@@ -585,17 +590,17 @@ mod tests {
             presence.value.as_deref().map(RawValue::get),
             Some(r#"{"a":1}"#)
         );
-        assert_eq!(presence.version, 1);
+        assert_eq!(presence.revision, 1);
     }
 
     #[test]
-    fn set_increments_version() {
+    fn set_increments_revision() {
         let mut presence = Presence::default();
         presence.set(raw(r#"{"a":1}"#));
-        let first = presence.version;
+        let first = presence.revision;
         presence.set(raw(r#"{"a":2}"#));
 
-        assert_eq!((first, presence.version), (1, 2));
+        assert_eq!((first, presence.revision), (1, 2));
     }
 
     #[test]

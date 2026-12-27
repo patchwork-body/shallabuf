@@ -39,12 +39,14 @@ impl TestRedis {
 
 #[allow(dead_code, reason = "only the server tests inspect Redis")]
 impl TestRedis {
-    /// Every field of the hash `key`, by field.
+    /// Every field of the hash `key`, by field, as Redis holds it,
+    /// e.g. `{"Zk9vbm…": "2"}` for `ch.app.<channel id>:listeners`.
     pub(crate) async fn hash(&self, key: &str) -> HashMap<String, String> {
         self.connection().await.hgetall(key).await.unwrap()
     }
 
-    /// How long each field of the hash `key` has left, by field.
+    /// How long each field of the hash `key` has left, by field,
+    /// e.g. `{"Ab3kQ9…": 29.8s}` for `ch.app.<channel id>`.
     /// A field that expires while it's read is left out, and a field with no TTL fails the test.
     pub(crate) async fn field_ttls(&self, key: &str) -> HashMap<String, Duration> {
         let mut redis = self.connection().await;
@@ -69,7 +71,17 @@ impl TestRedis {
             .collect()
     }
 
-    /// Holds every client's commands for `duration`, the node's included.
+    /// Empties Redis, as a restart without persistence would:
+    /// every presence, listener count and presence size is gone.
+    pub(crate) async fn flush(&self) {
+        ::redis::cmd("FLUSHALL")
+            .query_async::<()>(&mut self.connection().await)
+            .await
+            .unwrap();
+    }
+
+    /// Holds every client's commands for `duration`, the node's included:
+    /// a heartbeat or a snapshot read waits until it ends.
     pub(crate) async fn pause(&self, duration: Duration) {
         ::redis::cmd("CLIENT")
             .arg("PAUSE")
@@ -80,6 +92,7 @@ impl TestRedis {
             .unwrap();
     }
 
+    /// A connection of its own, as any other client of Redis opens.
     async fn connection(&self) -> MultiplexedConnection {
         ::redis::Client::open(self.url.as_str())
             .unwrap()

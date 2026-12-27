@@ -359,6 +359,84 @@ async fn presence_set_and_patched_is_stored_with_heartbeat_ttl() {
     assert!(ttls.values().all(|left| *left <= ttl), "{ttls:?}");
 }
 
+/// A heartbeat every 0.2 s and a TTL of 0.6 s: a presence nobody renews expires within a second.
+const FAST_HEARTBEAT: [(&str, &str); 2] = [
+    ("CHANNEL_HEARTBEAT_INTERVAL_SECS", "0.2"),
+    ("CHANNEL_HEARTBEAT_TTL_SECS", "0.6"),
+];
+
+#[tokio::test]
+async fn presence_outlives_its_ttl_while_its_connection_stays() {
+    let server = TestServer::start_with(&FAST_HEARTBEAT).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.set_presence(&canvas, json!({"x": 1})).await;
+    bob.next().await;
+
+    // over twice the TTL, with no write: only heartbeats keep it
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+    assert_eq!(
+        stored,
+        [json!({"revision": 1, "user_id": "user", "payload": {"x": 1}})]
+    );
+}
+
+#[tokio::test]
+async fn presence_lost_from_redis_is_written_back() {
+    let server = TestServer::start_with(&FAST_HEARTBEAT).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.set_presence(&canvas, json!({"x": 1})).await;
+    bob.next().await;
+
+    server.redis().flush().await;
+    assert!(server.stored_presences(&canvas).await.is_empty());
+
+    // the next heartbeat finds it missing, and writes it back from the node's memory
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let stored: Vec<_> = server
+        .stored_presences(&canvas)
+        .await
+        .into_values()
+        .collect();
+    assert_eq!(
+        stored,
+        [json!({"revision": 1, "user_id": "user", "payload": {"x": 1}})]
+    );
+    assert_eq!(server.presence_ttls(&canvas).await.len(), 1);
+}
+
+#[tokio::test]
+async fn presence_of_connection_that_left_is_not_written_back() {
+    let server = TestServer::start_with(&FAST_HEARTBEAT).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    let canvas = alice.join(CANVAS).await;
+    bob.join(CANVAS).await;
+
+    alice.set_presence(&canvas, json!({"x": 1})).await;
+    bob.next().await;
+    alice.leave(&canvas).await;
+
+    // several heartbeats: bob's connection is still in the channel, alice's isn't
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    assert!(server.stored_presences(&canvas).await.is_empty());
+}
+
 #[tokio::test]
 async fn set_presence_message_sent_to_every_member_but_its_sender() {
     let server = TestServer::start().await;
@@ -413,12 +491,12 @@ async fn presence_stored_in_redis() {
         .collect();
     assert_eq!(
         stored,
-        [json!({"version": 1, "user_id": "user", "payload": {"cursor": [1, 2]}})]
+        [json!({"revision": 1, "user_id": "user", "payload": {"cursor": [1, 2]}})]
     );
 }
 
 #[tokio::test]
-async fn every_presence_set_increments_the_version() {
+async fn every_presence_set_increments_the_revision() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
@@ -435,7 +513,7 @@ async fn every_presence_set_increments_the_version() {
         .collect();
     assert_eq!(
         stored,
-        [json!({"version": 2, "user_id": "user", "payload": {"n": 2}})]
+        [json!({"revision": 2, "user_id": "user", "payload": {"n": 2}})]
     );
 }
 
@@ -451,7 +529,7 @@ async fn joining_a_channel_again_keeps_the_presence() {
     // answered only after the write before it: a connection handles one message at a time
     ws.leave(&format!("{:022}", 0)).await;
 
-    // a presence started over by the second join would be back at version 1
+    // a presence started over by the second join would be back at revision 1
     let stored: Vec<_> = server
         .stored_presences(&canvas)
         .await
@@ -460,7 +538,7 @@ async fn joining_a_channel_again_keeps_the_presence() {
 
     assert_eq!(
         stored,
-        [json!({"version": 2, "user_id": "user", "payload": {"n": 2}})]
+        [json!({"revision": 2, "user_id": "user", "payload": {"n": 2}})]
     );
 }
 
@@ -782,7 +860,7 @@ async fn leaving_a_channel_deletes_the_presence() {
 
     assert_eq!(
         stored,
-        [json!({"version": 1, "user_id": "user", "payload": {"n": 2}})]
+        [json!({"revision": 1, "user_id": "user", "payload": {"n": 2}})]
     );
 }
 
@@ -1247,7 +1325,7 @@ async fn first_presence_patch_arrives_as_merged_value() {
 }
 
 #[tokio::test]
-async fn patched_presence_stored_in_redis_with_next_version() {
+async fn patched_presence_stored_in_redis_with_next_revision() {
     let server = TestServer::start().await;
     let mut ws = client(&server).await;
     let canvas = ws.join(CANVAS).await;
@@ -1265,7 +1343,7 @@ async fn patched_presence_stored_in_redis_with_next_version() {
 
     assert_eq!(
         stored,
-        [json!({"version": 2, "user_id": "user", "payload": {"b": 2, "c": 3}})]
+        [json!({"revision": 2, "user_id": "user", "payload": {"b": 2, "c": 3}})]
     );
 }
 
@@ -1355,7 +1433,7 @@ async fn small_patch_growing_presence_over_size_limit_is_refused() {
 
     assert_eq!(
         stored,
-        [json!({"version": 1, "user_id": "user", "payload": {"padding": padding}})]
+        [json!({"revision": 1, "user_id": "user", "payload": {"padding": padding}})]
     );
     bob.assert_nothing_more().await;
 }

@@ -6,14 +6,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::server::{channels::ChannelAddress, connection::ConnId};
+use crate::server::{ConnId, channels::ChannelAddress};
 
 pub use redis::RedisStorage;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PresenceRecord {
-    pub version: u64,
+    pub revision: u64,
     pub user_id: String,
+
     /// The JSON object, serialized.
     pub payload: Box<RawValue>,
 }
@@ -39,6 +40,17 @@ pub trait PresenceStorage: fmt::Debug + Send + Sync {
         record: &PresenceRecord,
     ) -> anyhow::Result<()>;
 
+    /// Stores new (or replaces existing) `presences` in `channel`, in one write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the presences may not have been stored.
+    async fn put_many(
+        &self,
+        channel: &ChannelAddress,
+        presences: &[Presence],
+    ) -> anyhow::Result<()>;
+
     /// Get every presence stored for `channel`.
     ///
     /// # Errors
@@ -52,4 +64,16 @@ pub trait PresenceStorage: fmt::Debug + Send + Sync {
     ///
     /// Returns an error if the presences may not have been deleted.
     async fn delete(&self, channels: &[ChannelAddress], conn_id: &ConnId) -> anyhow::Result<()>;
+
+    /// Renews the TTL of the presences of the connections `conn_ids` in `channel`.
+    /// Returns those the storage no longer has, e.g. lost to a restart or expired during an outage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the presences may not have been renewed.
+    async fn refresh(
+        &self,
+        channel: &ChannelAddress,
+        conn_ids: &[ConnId],
+    ) -> anyhow::Result<Vec<ConnId>>;
 }
