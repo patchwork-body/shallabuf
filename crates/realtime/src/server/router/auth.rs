@@ -6,7 +6,7 @@ use super::Ctx;
 
 use crate::{
     auth::session::{RenewError, Session},
-    server::{auth_state::AuthState, codes::ToStatusCode, connection::ConnId, exit::Exit},
+    server::{ConnId, auth_state::AuthState, codes::ToStatusCode, exit::Exit},
 };
 
 pub(super) async fn auth(token: &str, ctx: &mut Ctx<'_>) -> Result<(), Exit> {

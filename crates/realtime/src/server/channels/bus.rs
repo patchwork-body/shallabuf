@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 use super::ChannelAddress;
 
-use crate::{config::NatsConfig, server::connection::ConnId};
+use crate::{config::NatsConfig, server::ConnId};
 
 /// The header naming the connection a published message comes from.
 const CONN_ID_HEADER: &str = "Conn-Id";
@@ -130,7 +130,7 @@ mod tests {
     use async_nats::HeaderMap;
 
     use super::{CONN_ID_HEADER, headers, sender};
-    use crate::server::connection::ConnId;
+    use crate::server::ConnId;
 
     #[test]
     fn sender_is_connection_headers_name() {

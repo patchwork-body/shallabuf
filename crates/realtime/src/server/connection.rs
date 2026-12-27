@@ -1,5 +1,3 @@
-mod conn_id;
-
 use std::panic::AssertUnwindSafe;
 
 use anyhow::anyhow;
@@ -9,8 +7,6 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 use tracing::{debug, error};
-
-pub(super) use conn_id::ConnId;
 
 use crate::{
     auth::jwks::Keyring,
