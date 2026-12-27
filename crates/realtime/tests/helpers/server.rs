@@ -129,7 +129,8 @@ impl TestServer {
         .expect("the node never noticed NATS was gone");
     }
 
-    /// The presences Redis holds for the test app's channel `channel_id`, by connection id.
+    /// The presences Redis holds for the test app's channel `channel_id`, by connection id,
+    /// e.g. `{"Ab3kQ9…": {"revision": 1, "user_id": "user", "payload": {"x": 1}}}`.
     pub(crate) async fn stored_presences(&self, channel_id: &str) -> HashMap<String, Value> {
         self.redis()
             .hash(&presence_key(channel_id))
@@ -139,7 +140,8 @@ impl TestServer {
             .collect()
     }
 
-    /// How long each presence of the test app's channel `channel_id` has left, by connection id.
+    /// How long each presence of the test app's channel `channel_id` has left, by connection id,
+    /// e.g. `{"Ab3kQ9…": 29.8s}`.
     pub(crate) async fn presence_ttls(&self, channel_id: &str) -> HashMap<String, Duration> {
         self.redis().field_ttls(&presence_key(channel_id)).await
     }
@@ -233,12 +235,13 @@ impl TestServer {
     }
 }
 
-/// The next message from the node, past any pings.
-/// The Redis key of the test app's channel `channel_id`, holding its presences.
+/// The Redis key of the test app's channel `channel_id`, holding its presences,
+/// e.g. `ch.app.T0nMGF0mGukMGIjoa3GBYQ`.
 fn presence_key(channel_id: &str) -> String {
     format!("ch.app.{channel_id}")
 }
 
+/// The next message from the node, past any pings.
 async fn next_reply(ws: &mut Client) -> Message {
     timeout(REPLY_TIMEOUT, async {
         loop {

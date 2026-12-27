@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -8,7 +9,10 @@ use futures_util::{StreamExt, future::join_all};
 use protocol::{PresenceOwner, ServerMessage};
 use serde_json::{Map, Value, value::RawValue};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, MissedTickBehavior, interval_at},
+};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, warn};
@@ -22,7 +26,7 @@ use super::{
 
 use crate::{
     config::Config,
-    server::{connection::ConnId, outbox::Outbox},
+    server::{ConnId, outbox::Outbox},
 };
 
 /// Why a presence write failed.
@@ -207,6 +211,7 @@ impl Registry {
     pub(in crate::server) async fn join(
         &self,
         app_id: &str,
+        user_id: &str,
         channel_id: &str,
         conn_id: ConnId,
         outbox: Outbox,
@@ -215,6 +220,7 @@ impl Registry {
         let subject = ChannelAddress::new(app_id, channel_id);
         let subscriber = Subscriber {
             outbox,
+            user_id: user_id.to_owned(),
             drop_connection_token,
             presence: Presence::default(),
             delivery: Delivery::Holding(Vec::new()),
@@ -240,7 +246,7 @@ impl Registry {
         }
 
         // bounded by the subscribe timeout: `channels` stays locked until NATS answers
-        let mut subscription = self.bus.subscribe(&subject).await?;
+        let subscription = self.bus.subscribe(&subject).await?;
 
         let stop_token = self.shutdown_token.child_token();
         let subscribers = Arc::new(Subscribers::with(conn_id, subscriber));
@@ -261,48 +267,23 @@ impl Registry {
 
         drop(channels);
 
-        self.task_tracker.spawn({
-            let channels = Arc::clone(&self.channels);
-            let max_message_bytes = self.config.server.max_outgoing_message_bytes();
-            let app_id = app_id.to_owned();
-            let channel_id = channel_id.to_owned();
+        self.task_tracker.spawn(heartbeat_loop(
+            subject.clone(),
+            Arc::clone(&subscribers),
+            Arc::clone(&self.storage),
+            self.config.channel.heartbeat_interval(),
+            stop_token.clone(),
+        ));
 
-            async move {
-                loop {
-                    tokio::select! {
-                        () = stop_token.cancelled() => break,
-                        msg = subscription.next() => {
-                            let Some(msg) = msg else {
-                                warn!(%subject, "NATS ended the subscription");
-
-                                channels.lock().await.forget(&app_id, &channel_id, &subscribers).await;
-                                return;
-                            };
-
-                            let sender = bus::sender(msg.headers.as_ref());
-
-                            let text = match Utf8Bytes::try_from(msg.payload) {
-                                Ok(text) => text,
-                                Err(e) => {
-                                    warn!(%subject, error = %e, "NATS update isn't UTF-8");
-                                    continue;
-                                }
-                            };
-
-                            // no connection could take it: an outbox refuses a message over the outgoing cap
-                            if text.len() > max_message_bytes {
-                                warn!(%subject, size = text.len(), max = max_message_bytes, "NATS update is over the outgoing message cap");
-                                continue;
-                            }
-
-                            subscribers.deliver(&text, sender.as_ref(), &subject).await;
-                        }
-                    }
-                }
-
-                let _ = subscription.unsubscribe().await;
-            }
-        });
+        self.task_tracker.spawn(fan_out_loop(
+            app_id.to_owned(),
+            channel_id.to_owned(),
+            subscription,
+            subscribers,
+            Arc::clone(&self.channels),
+            self.config.server.max_outgoing_message_bytes(),
+            stop_token,
+        ));
 
         Ok(())
     }
@@ -412,12 +393,12 @@ impl Registry {
         }
 
         presence.set(payload.clone());
-        let version = presence.version;
+        let revision = presence.revision;
 
         drop(subscribers);
 
         let record = PresenceRecord {
-            version,
+            revision,
             user_id: user_id.to_owned(),
             payload,
         };
@@ -511,12 +492,12 @@ impl Registry {
         let patch_as_first_presence = presence.value.is_none();
 
         presence.set(payload.clone());
-        let version = presence.version;
+        let revision = presence.revision;
 
         drop(subscribers);
 
         let record = PresenceRecord {
-            version,
+            revision,
             user_id: user_id.to_owned(),
             payload,
         };
@@ -653,4 +634,125 @@ impl Registry {
             warn!("messages to NATS lost: {e:#}");
         }
     }
+}
+
+/// Renews the TTL of this node's presences in the channel at `subject` every `interval`,
+/// and writes back those the storage lost, until `stop_token` is cancelled.
+async fn heartbeat_loop(
+    subject: ChannelAddress,
+    subscribers: Arc<Subscribers>,
+    storage: Arc<dyn PresenceStorage>,
+    interval: Duration,
+    stop_token: CancellationToken,
+) {
+    // skip one heartbeat interval, no presence can expire yet
+    let mut heartbeat = interval_at(Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            () = stop_token.cancelled() => break,
+            _ = heartbeat.tick() => {
+                // collected under the lock, released before Redis is called
+                let subscribers_with_presence: Vec<ConnId> = subscribers
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, subscriber)| subscriber.presence.value.is_some())
+                    .map(|(conn_id, _)| *conn_id)
+                    .collect();
+
+                // a failed heartbeat is retried on the next tick: the TTL outlasts several
+                // those subscribers presences that weren't found in the storage shall be restored from the node's memory
+                let subscribers_with_missing_presences = match storage.refresh(&subject, &subscribers_with_presence).await {
+                    Ok(missing) => missing,
+                    Err(e) => {
+                        warn!(%subject, "presences not renewed: {e:#}");
+                        continue;
+                    }
+                };
+
+                if subscribers_with_missing_presences.is_empty() {
+                    continue;
+                }
+
+                // restore the missing presences
+                let subscribers = subscribers.lock().await;
+
+                let presences: Vec<storage::Presence> = subscribers_with_missing_presences
+                    .iter()
+                    .filter_map(|conn_id| {
+                        let subscriber = subscribers.get(conn_id)?;
+                        let payload = subscriber.presence.value.clone()?;
+
+                        Some(storage::Presence {
+                            conn_id: *conn_id,
+                            record: PresenceRecord {
+                                revision: subscriber.presence.revision,
+                                user_id: subscriber.user_id.clone(),
+                                payload,
+                            },
+                        })
+                    })
+                    .collect();
+
+                if let Err(e) = storage.put_many(&subject, &presences).await {
+                    warn!(%subject, "lost presences not written back: {e:#}");
+                }
+
+                drop(subscribers);
+            }
+        }
+    }
+}
+
+/// Delivers each update NATS sends for the channel to its local subscribers,
+/// until `stop_token` is cancelled or NATS ends the subscription.
+async fn fan_out_loop(
+    app_id: String,
+    channel_id: String,
+    mut subscription: async_nats::Subscriber,
+    subscribers: Arc<Subscribers>,
+    channels: Arc<Mutex<Channels>>,
+    max_message_bytes: usize,
+    stop_token: CancellationToken,
+) {
+    let subject = ChannelAddress::new(&app_id, &channel_id);
+
+    // cancel stop_token once dropped. Unsubscribe from the channel shall also stop heartbeat
+    let _stop_heartbeat = stop_token.clone().drop_guard();
+
+    loop {
+        tokio::select! {
+            () = stop_token.cancelled() => break,
+            msg = subscription.next() => {
+                let Some(msg) = msg else {
+                    warn!(%subject, "NATS ended the subscription");
+
+                    channels.lock().await.forget(&app_id, &channel_id, &subscribers).await;
+                    return;
+                };
+
+                let sender = bus::sender(msg.headers.as_ref());
+
+                let text = match Utf8Bytes::try_from(msg.payload) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        warn!(%subject, error = %e, "NATS update isn't UTF-8");
+                        continue;
+                    }
+                };
+
+                // no connection could take it: an outbox refuses a message over the outgoing cap
+                if text.len() > max_message_bytes {
+                    warn!(%subject, size = text.len(), max = max_message_bytes, "NATS update is over the outgoing message cap");
+                    continue;
+                }
+
+                subscribers.deliver(&text, sender.as_ref(), &subject).await;
+            }
+        }
+    }
+
+    let _ = subscription.unsubscribe().await;
 }

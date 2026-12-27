@@ -57,6 +57,7 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
     ctx.registry
         .join(
             session.app_id(),
+            session.user_id(),
             &id,
             *conn_id,
             ctx.outbox.clone(),

@@ -120,7 +120,7 @@ async fn reader_loop(
     let mut last_msg_received_at = Instant::now();
     let deadline = Instant::now() + config.waiting_room_timeout();
 
-    // Drops current connection
+    // drops current connection
     let drop_connection_token = CancellationToken::new();
 
     loop {
