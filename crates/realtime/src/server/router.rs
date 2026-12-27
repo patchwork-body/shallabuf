@@ -10,8 +10,8 @@ use tracing::debug;
 use crate::{
     auth::{jwks::Keyring, session::Session},
     server::{
-        auth_state::AuthState, channels::registry::Registry, codes::ToStatusCode,
-        connection::ConnId, exit::Exit, outbox::Outbox,
+        ConnId, auth_state::AuthState, channels::registry::Registry, codes::ToStatusCode,
+        exit::Exit, outbox::Outbox,
     },
 };
 

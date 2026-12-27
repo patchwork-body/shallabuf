@@ -1,4 +1,4 @@
-use crate::{auth::session::Session, server::connection::ConnId};
+use crate::{auth::session::Session, server::ConnId};
 
 /// A connection's progress through authentication.
 ///
