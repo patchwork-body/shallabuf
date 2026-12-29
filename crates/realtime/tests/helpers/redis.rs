@@ -45,6 +45,15 @@ impl TestRedis {
         self.connection().await.hgetall(key).await.unwrap()
     }
 
+    /// Sets `field` of the hash `key` to `value`
+    pub(crate) async fn set_field(&self, key: &str, field: &str, value: &str) {
+        self.connection()
+            .await
+            .hset::<_, _, _, ()>(key, field, value)
+            .await
+            .unwrap();
+    }
+
     /// How long each field of the hash `key` has left, by field,
     /// e.g. `{"Ab3kQ9…": 29.8s}` for `ch.app.<channel id>`.
     /// A field that expires while it's read is left out, and a field with no TTL fails the test.
@@ -71,8 +80,6 @@ impl TestRedis {
             .collect()
     }
 
-    /// Empties Redis, as a restart without persistence would:
-    /// every presence, listener count and presence size is gone.
     pub(crate) async fn flush(&self) {
         ::redis::cmd("FLUSHALL")
             .query_async::<()>(&mut self.connection().await)
@@ -87,6 +94,17 @@ impl TestRedis {
             .arg("PAUSE")
             .arg(duration.as_millis().to_string())
             .arg("ALL")
+            .query_async::<()>(&mut self.connection().await)
+            .await
+            .unwrap();
+    }
+
+    /// Holds every client's writes for `duration`, the node's included, while reads go through.
+    pub(crate) async fn pause_writes(&self, duration: Duration) {
+        ::redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(duration.as_millis().to_string())
+            .arg("WRITE")
             .query_async::<()>(&mut self.connection().await)
             .await
             .unwrap();

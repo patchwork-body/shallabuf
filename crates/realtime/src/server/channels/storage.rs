@@ -56,7 +56,7 @@ pub trait PresenceStorage: fmt::Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns an error if the channel's presences can't be read.
-    async fn all(&self, channel: &ChannelAddress) -> anyhow::Result<Vec<Presence>>;
+    async fn get_all(&self, channel: &ChannelAddress) -> anyhow::Result<Vec<Presence>>;
 
     /// Deletes the presence of the connection `conn_id` from each of `channels`.
     ///
@@ -76,4 +76,23 @@ pub trait PresenceStorage: fmt::Debug + Send + Sync {
         channel: &ChannelAddress,
         conn_ids: &[ConnId],
     ) -> anyhow::Result<Vec<ConnId>>;
+
+    /// Stores `count` as listeners in `channel` on this node: how many of node's connections listen to the channel.
+    /// It expires after the heartbeat TTL unless written again; a count of 0 deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the count may not have been stored.
+    async fn set_listeners_count(
+        &self,
+        channel: &ChannelAddress,
+        count: usize,
+    ) -> anyhow::Result<()>;
+
+    /// The listeners in `channel` on every node, as each last wrote them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the counts can't be read.
+    async fn get_listeners_count(&self, channel: &ChannelAddress) -> anyhow::Result<usize>;
 }

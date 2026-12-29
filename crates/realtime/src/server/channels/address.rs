@@ -13,6 +13,18 @@ impl ChannelAddress {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// `ch.<app id>.<channel id>:listeners`: how many connections each node has in the channel,
+    /// one field per node, named by its id, e.g.:
+    ///
+    /// ```text
+    /// ch.app.T0nMGF0mGukMGIjoa3GBYQ:listeners
+    ///   Zk9vbmVBcmFuZG9tMTIzNA  →  6001
+    ///   Q2xhdWRlQ29kZTIwMjZhYQ  →  3500
+    /// ```
+    pub fn listeners_key(&self) -> String {
+        format!("{}:listeners", self.0)
+    }
 }
 
 impl fmt::Display for ChannelAddress {

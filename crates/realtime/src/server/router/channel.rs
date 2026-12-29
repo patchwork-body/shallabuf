@@ -9,7 +9,10 @@ use serde_json::value::RawValue;
 
 use super::{Ctx, authenticated};
 
-use crate::server::{channels::registry::WritePresenceError, exit::Exit};
+use crate::server::{
+    channels::registry::{JoinError, WritePresenceError},
+    exit::Exit,
+};
 
 /// Length of a channel id: 128 bits in base64url without padding.
 const CHANNEL_ID_LEN: usize = 22;
@@ -43,18 +46,14 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
 
     let hash = Sha256::digest(channel.as_bytes());
     let id = URL_SAFE_NO_PAD.encode(&hash[..16]); // == `CHANNEL_ID_LEN`
+
     let joined = ServerMessage::Joined {
-        channel,
+        channel: channel.clone(),
         id: id.clone(),
     };
 
-    // a connection already in the channel
-    if ctx.registry.is_member(&id, conn_id).await {
-        ctx.outbox.send(&joined).await?;
-        return Ok(());
-    }
-
-    ctx.registry
+    let snapshot = match ctx
+        .registry
         .join(
             session.app_id(),
             session.user_id(),
@@ -64,15 +63,33 @@ pub(super) async fn join(channel: String, ctx: &Ctx<'_>) -> Result<(), Exit> {
             ctx.drop_connection_token.clone(),
         )
         .await
-        // NATS failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
-        .map_err(|e| Exit::Drop(e.context("joining a channel")))?;
+    {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            return match e {
+                // a repeat join: `joined` again, without a snapshot
+                JoinError::AlreadyJoined => {
+                    ctx.outbox.send(&joined).await?;
+                    Ok(())
+                }
+                JoinError::Full => {
+                    ctx.outbox
+                        .send(&ServerMessage::JoinRefused {
+                            channel,
+                            code: JoinRefusal::LimitExceeded,
+                            message: e.to_string(),
+                        })
+                        .await?;
 
-    let snapshot = ctx
-        .registry
-        .snapshot(session.app_id(), &id, conn_id)
-        .await
-        // Redis failing is the node's problem too
-        .map_err(|e| Exit::Drop(e.context("reading the channel's snapshot")))?;
+                    Ok(())
+                }
+                // Redis or NATS failing is the node's problem, not the client's: drop it, so it reconnects elsewhere
+                JoinError::Uncounted(_) | JoinError::Unsubscribed(_) | JoinError::Unread(_) => {
+                    Err(Exit::Drop(anyhow!(e).context("joining a channel")))
+                }
+            };
+        }
+    };
 
     // nothing about the channel comes before its `joined`
     let mut msgs = vec![joined];
