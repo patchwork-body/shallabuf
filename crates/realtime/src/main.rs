@@ -7,7 +7,7 @@ use realtime::{
     auth::jwks,
     config::Config,
     nats,
-    server::{Bus, RedisStorage, Registry, WsServer},
+    server::{Bus, NodeId, RedisStorage, Registry, WsServer},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -47,7 +47,10 @@ async fn run() -> anyhow::Result<()> {
     let refresh_loop = jwks::RefreshLoop::new(jwks_client, jwks.keys);
     let (nats, nats_events) = nats::connect(&config.nats).await?;
     let nats_watcher = nats::ConnectionWatcher::new(nats_events);
-    let storage = Arc::new(RedisStorage::connect(config).await?);
+    let node_id = NodeId::random();
+    info!(%node_id, "node id, naming this node's field in every channel's listener counts");
+
+    let storage = Arc::new(RedisStorage::connect(config, node_id).await?);
     let bus = Bus::new(nats, &config.nats);
     let keyring = refresh_loop.keyring();
 

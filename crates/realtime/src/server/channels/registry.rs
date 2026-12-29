@@ -29,6 +29,30 @@ use crate::{
     server::{ConnId, outbox::Outbox},
 };
 
+/// Why a join failed.
+#[derive(Debug, Error)]
+pub(in crate::server) enum JoinError {
+    /// The connection is in the channel already: a repeat join takes no slot, and gets no new snapshot.
+    #[error("already a member of this channel")]
+    AlreadyJoined,
+
+    /// The channel has reached its listener cap, counting every node's listeners.
+    #[error("channel has as many listeners as it holds")]
+    Full,
+
+    /// Redis didn't say how many listeners the channel has, so the cap can't be checked.
+    #[error("reading the channel's listeners from Redis")]
+    Uncounted(#[source] anyhow::Error),
+
+    /// NATS didn't subscribe the node to the channel, so the connection would get none of its updates.
+    #[error("subscribing to the channel over NATS")]
+    Unsubscribed(#[source] anyhow::Error),
+
+    /// Redis didn't return the channel's presences, so the connection can't get its snapshot.
+    #[error("reading the channel's presences from Redis")]
+    Unread(#[source] anyhow::Error),
+}
+
 /// Why a presence write failed.
 #[derive(Debug, Error)]
 pub(in crate::server) enum WritePresenceError {
@@ -60,6 +84,16 @@ pub(in crate::server) enum WritePresenceError {
     /// NATS didn't take the presence, so other members don't get it.
     #[error("broadcasting the presence over NATS")]
     Unpublished(#[source] anyhow::Error),
+}
+
+/// What a connection leaving a channel leaves behind.
+#[derive(Debug)]
+struct Left {
+    /// Whether it had a presence there: one to delete, and to announce as departed.
+    had_presence: bool,
+
+    /// This node's connections still in the channel: its listeners to store.
+    listeners_count: usize,
 }
 
 #[derive(Debug)]
@@ -98,33 +132,32 @@ impl Channels {
     }
 
     /// Removes the connection from the channel, and stops the channel if it was the last one.
-    /// Returns whether the connection had a presence there.
-    async fn leave(&mut self, app_id: &str, channel_id: &str, conn_id: &ConnId) -> bool {
+    /// Returns what the connection left behind, or `None` if the node doesn't follow the channel.
+    async fn leave(&mut self, app_id: &str, channel_id: &str, conn_id: &ConnId) -> Option<Left> {
         self.unlist(channel_id, conn_id);
 
         let subject = ChannelAddress::new(app_id, channel_id);
-
-        let Some(channel) = self.by_subject.get(&subject) else {
-            return false;
-        };
-
+        let channel = self.by_subject.get(&subject)?;
         let mut subscribers = channel.subscribers.lock().await;
 
         let had_presence = subscribers
             .remove(conn_id)
             .is_some_and(|subscriber| subscriber.presence.value.is_some());
 
-        if !subscribers.is_empty() {
-            return had_presence;
-        }
+        let left = Left {
+            had_presence,
+            listeners_count: subscribers.len(),
+        };
 
         drop(subscribers);
 
-        if let Some(channel) = self.by_subject.remove(&subject) {
+        if left.listeners_count == 0
+            && let Some(channel) = self.by_subject.remove(&subject)
+        {
             channel.stop_token.cancel();
         }
 
-        had_presence
+        Some(left)
     }
 
     /// Removes the channel and takes it off every subscriber's list,
@@ -187,27 +220,22 @@ impl Registry {
             .map(|channel| Arc::clone(&channel.subscribers))
     }
 
-    /// Whether the connection is in the channel.
-    pub(in crate::server) async fn is_member(&self, channel_id: &str, conn_id: &ConnId) -> bool {
-        self.channels
-            .lock()
-            .await
-            .by_conn
-            .get(conn_id)
-            .is_some_and(|channel_ids| channel_ids.contains(channel_id))
-    }
-
-    /// Adds the connection to the channel, holding its updates until [`Self::start_receiving`].
+    /// Adds the connection to the channel, holding its updates until [`Self::start_receiving`],
+    /// and returns the channel's snapshot: every presence stored for it, except the connection's own.
     /// Cancelling `drop_connection_token` drops the connection.
     /// A connection already in the channel keeps its entry.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - the connection is in the channel already;
+    /// - the channel has reached its listener cap;
+    /// - Redis doesn't say how many listeners the channel has;
     /// - the node isn't connected to NATS;
     /// - NATS refuses the subscription;
     /// - the subscription can't be sent to NATS;
     /// - NATS doesn't answer within the subscribe timeout;
+    /// - Redis doesn't return the channel's presences;
     pub(in crate::server) async fn join(
         &self,
         app_id: &str,
@@ -216,8 +244,35 @@ impl Registry {
         conn_id: ConnId,
         outbox: Outbox,
         drop_connection_token: CancellationToken,
-    ) -> anyhow::Result<()> {
+    ) -> Result<Vec<storage::Presence>, JoinError> {
+        let already_joined = self
+            .channels
+            .lock()
+            .await
+            .by_conn
+            .get(&conn_id)
+            .is_some_and(|channel_ids| channel_ids.contains(channel_id));
+
+        if already_joined {
+            return Err(JoinError::AlreadyJoined);
+        }
+
         let subject = ChannelAddress::new(app_id, channel_id);
+
+        let listeners_count = self
+            .storage
+            .get_listeners_count(&subject)
+            .await
+            .map_err(JoinError::Uncounted)?;
+
+        let max = self.config.channel.max_listeners();
+
+        if listeners_count >= max {
+            debug!(%subject, listeners_count, max, "join refused: channel at its listener cap");
+
+            return Err(JoinError::Full);
+        }
+
         let subscriber = Subscriber {
             outbox,
             user_id: user_id.to_owned(),
@@ -228,36 +283,50 @@ impl Registry {
 
         let mut channels = self.channels.lock().await;
 
-        if let Some(channel) = channels.by_subject.get(&subject) {
-            channel
-                .subscribers
-                .lock()
+        let listeners_count = if let Some(channel) = channels.by_subject.get(&subject) {
+            let mut subscribers = channel.subscribers.lock().await;
+            subscribers.entry(conn_id).or_insert(subscriber);
+
+            subscribers.len()
+        } else {
+            // bounded by the subscribe timeout: `channels` stays locked until NATS answers
+            let subscription = self
+                .bus
+                .subscribe(&subject)
                 .await
-                .entry(conn_id)
-                .or_insert(subscriber);
+                .map_err(JoinError::Unsubscribed)?;
 
-            channels
-                .by_conn
-                .entry(conn_id)
-                .or_default()
-                .insert(channel_id.to_owned());
+            let stop_token = self.shutdown_token.child_token();
+            let subscribers = Arc::new(Subscribers::with(conn_id, subscriber));
 
-            return Ok(());
-        }
+            channels.by_subject.insert(
+                subject.clone(),
+                Channel {
+                    stop_token: stop_token.clone(),
+                    subscribers: Arc::clone(&subscribers),
+                },
+            );
 
-        // bounded by the subscribe timeout: `channels` stays locked until NATS answers
-        let subscription = self.bus.subscribe(&subject).await?;
+            self.task_tracker.spawn(heartbeat_loop(
+                subject.clone(),
+                Arc::clone(&subscribers),
+                Arc::clone(&self.storage),
+                self.config.channel.heartbeat_interval(),
+                stop_token.clone(),
+            ));
 
-        let stop_token = self.shutdown_token.child_token();
-        let subscribers = Arc::new(Subscribers::with(conn_id, subscriber));
+            self.task_tracker.spawn(fan_out_loop(
+                app_id.to_owned(),
+                channel_id.to_owned(),
+                subscription,
+                subscribers,
+                Arc::clone(&self.channels),
+                self.config.server.max_outgoing_message_bytes(),
+                stop_token,
+            ));
 
-        channels.by_subject.insert(
-            subject.clone(),
-            Channel {
-                stop_token: stop_token.clone(),
-                subscribers: Arc::clone(&subscribers),
-            },
-        );
+            1
+        };
 
         channels
             .by_conn
@@ -267,25 +336,22 @@ impl Registry {
 
         drop(channels);
 
-        self.task_tracker.spawn(heartbeat_loop(
-            subject.clone(),
-            Arc::clone(&subscribers),
-            Arc::clone(&self.storage),
-            self.config.channel.heartbeat_interval(),
-            stop_token.clone(),
-        ));
+        // scan for presences once subscribed, therefore no change is missed between the snapshot and the updates after it;
+        // sent together with the count write: one round trip for both
+        let (set_listeners_count_outcome, get_all_presences_outcome) = tokio::join!(
+            self.storage.set_listeners_count(&subject, listeners_count),
+            self.storage.get_all(&subject),
+        );
 
-        self.task_tracker.spawn(fan_out_loop(
-            app_id.to_owned(),
-            channel_id.to_owned(),
-            subscription,
-            subscribers,
-            Arc::clone(&self.channels),
-            self.config.server.max_outgoing_message_bytes(),
-            stop_token,
-        ));
+        // the next heartbeat writes the count again: the join goes on without it
+        if let Err(e) = set_listeners_count_outcome {
+            warn!(%subject, "listeners count not stored: {e:#}");
+        }
 
-        Ok(())
+        let mut presences = get_all_presences_outcome.map_err(JoinError::Unread)?;
+        presences.retain(|presence| presence.conn_id != conn_id);
+
+        Ok(presences)
     }
 
     /// Queues the updates held for the connection, FIFO,
@@ -313,27 +379,6 @@ impl Registry {
         subscribers
             .catch_up(conn_id, self.config.server.send_timeout())
             .await
-    }
-
-    /// Every presence stored for the channel, except the connection's own.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the storage can't read the channel's presences.
-    pub(in crate::server) async fn snapshot(
-        &self,
-        app_id: &str,
-        channel_id: &str,
-        conn_id: &ConnId,
-    ) -> anyhow::Result<Vec<storage::Presence>> {
-        let mut presences = self
-            .storage
-            .all(&ChannelAddress::new(app_id, channel_id))
-            .await?;
-
-        presences.retain(|presence| presence.conn_id != *conn_id);
-
-        Ok(presences)
     }
 
     /// Replaces the connection's presence in the channel, and increments its version.
@@ -534,7 +579,7 @@ impl Registry {
             .map_err(WritePresenceError::Unpublished)
     }
 
-    /// Removes the connection from the channel, and deletes its presence.
+    /// Removes the connection from the channel, deletes its presence, and updates node's listeners count.
     pub(in crate::server) async fn leave(
         &self,
         app_id: &str,
@@ -542,20 +587,32 @@ impl Registry {
         channel_id: &str,
         conn_id: &ConnId,
     ) {
-        let had_presence = self
+        let Some(left) = self
             .channels
             .lock()
             .await
             .leave(app_id, channel_id, conn_id)
-            .await;
+            .await
+        else {
+            return;
+        };
 
-        if had_presence {
-            self.depart(app_id, user_id, &[channel_id.to_owned()], conn_id)
-                .await;
-        }
+        let channel_ids = [channel_id.to_owned()];
+        let with_presence: &[String] = if left.had_presence { &channel_ids } else { &[] };
+
+        let listeners_counts = [(
+            ChannelAddress::new(app_id, channel_id),
+            left.listeners_count,
+        )];
+
+        tokio::join!(
+            self.store_listeners_counts(&listeners_counts),
+            self.depart(app_id, user_id, with_presence, conn_id),
+        );
     }
 
-    /// Removes the connection from every channel it's in, and deletes its presences.
+    /// Removes the connection from every channel it's in, deletes its presences,
+    /// and stores the node's listeners in each.
     pub(in crate::server) async fn leave_all(&self, app_id: &str, user_id: &str, conn_id: &ConnId) {
         let mut channels = self.channels.lock().await;
 
@@ -563,17 +620,49 @@ impl Registry {
             return;
         };
 
+        let mut listeners_counts = Vec::new();
         let mut with_presence = Vec::new();
 
         for channel_id in channel_ids {
-            if channels.leave(app_id, &channel_id, conn_id).await {
+            let Some(left) = channels.leave(app_id, &channel_id, conn_id).await else {
+                continue;
+            };
+
+            listeners_counts.push((
+                ChannelAddress::new(app_id, &channel_id),
+                left.listeners_count,
+            ));
+
+            if left.had_presence {
                 with_presence.push(channel_id);
             }
         }
 
         drop(channels);
 
-        self.depart(app_id, user_id, &with_presence, conn_id).await;
+        tokio::join!(
+            self.store_listeners_counts(&listeners_counts),
+            self.depart(app_id, user_id, &with_presence, conn_id),
+        );
+    }
+
+    /// Stores this node's listeners in each channel of `listeners_counts`, all at once.
+    /// A failure is logged: the next heartbeat writes the count again.
+    async fn store_listeners_counts(&self, listeners_counts: &[(ChannelAddress, usize)]) {
+        join_all(
+            listeners_counts
+                .iter()
+                .map(|(address, listeners_count)| async move {
+                    if let Err(e) = self
+                        .storage
+                        .set_listeners_count(address, *listeners_count)
+                        .await
+                    {
+                        warn!(%address, "listeners count not stored: {e:#}");
+                    }
+                }),
+        )
+        .await;
     }
 
     /// Deletes the connection's presence from each of `channel_ids`,
@@ -637,7 +726,8 @@ impl Registry {
 }
 
 /// Renews the TTL of this node's presences in the channel at `subject` every `interval`,
-/// and writes back those the storage lost, until `stop_token` is cancelled.
+/// writes back those the storage lost, and stores the node's listeners there with a fresh TTL,
+/// until `stop_token` is cancelled.
 async fn heartbeat_loop(
     subject: ChannelAddress,
     subscribers: Arc<Subscribers>,
@@ -654,17 +744,31 @@ async fn heartbeat_loop(
             () = stop_token.cancelled() => break,
             _ = heartbeat.tick() => {
                 // collected under the lock, released before Redis is called
-                let subscribers_with_presence: Vec<ConnId> = subscribers
-                    .lock()
-                    .await
-                    .iter()
-                    .filter(|(_, subscriber)| subscriber.presence.value.is_some())
-                    .map(|(conn_id, _)| *conn_id)
-                    .collect();
+                let (subscribers_with_presence, listeners_count) = {
+                    let locked = subscribers.lock().await;
+
+                    let with_presence: Vec<ConnId> = locked
+                        .iter()
+                        .filter(|(_, subscriber)| subscriber.presence.value.is_some())
+                        .map(|(conn_id, _)| *conn_id)
+                        .collect();
+
+                    (with_presence, locked.len())
+                };
+
+                // sent together: renewing the presences and writing the count take one round trip
+                let (refreshed, stored) = tokio::join!(
+                    storage.refresh(&subject, &subscribers_with_presence),
+                    storage.set_listeners_count(&subject, listeners_count),
+                );
+
+                if let Err(e) = stored {
+                    warn!(%subject, "listeners count not stored: {e:#}");
+                }
 
                 // a failed heartbeat is retried on the next tick: the TTL outlasts several
                 // those subscribers presences that weren't found in the storage shall be restored from the node's memory
-                let subscribers_with_missing_presences = match storage.refresh(&subject, &subscribers_with_presence).await {
+                let subscribers_with_missing_presences = match refreshed {
                     Ok(missing) => missing,
                     Err(e) => {
                         warn!(%subject, "presences not renewed: {e:#}");

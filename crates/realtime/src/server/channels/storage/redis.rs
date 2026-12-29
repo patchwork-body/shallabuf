@@ -13,13 +13,16 @@ use tracing::{info, warn};
 use super::{Presence, PresenceRecord, PresenceStorage};
 use crate::{
     config::Config,
-    server::{ConnId, channels::ChannelAddress},
+    server::{ConnId, NodeId, channels::ChannelAddress},
 };
 
 pub struct RedisStorage {
     redis: ConnectionManager,
     timeout: Duration,
     presence_ttl_ms: u64,
+
+    /// Names this node's field in every channel's listener counts.
+    node_id: String,
 }
 
 impl RedisStorage {
@@ -35,7 +38,7 @@ impl RedisStorage {
     /// - the Redis URL can't be used;
     /// - Redis refuses every attempt to connect;
     /// - Redis doesn't answer within the connect timeout;
-    pub async fn connect(config: &Config) -> anyhow::Result<Self> {
+    pub async fn connect(config: &Config, node_id: NodeId) -> anyhow::Result<Self> {
         let client = Client::open(config.redis.url()).context("opening the Redis client")?;
         let manager_config =
             ConnectionManagerConfig::new().set_connection_timeout(config.redis.connect_timeout());
@@ -59,6 +62,7 @@ impl RedisStorage {
             redis,
             timeout: config.redis.timeout(),
             presence_ttl_ms,
+            node_id: node_id.to_string(),
         })
     }
 
@@ -82,6 +86,7 @@ impl fmt::Debug for RedisStorage {
         f.debug_struct("RedisStorage")
             .field("timeout", &self.timeout)
             .field("presence_ttl_ms", &self.presence_ttl_ms)
+            .field("node_id", &self.node_id)
             .finish_non_exhaustive()
     }
 }
@@ -146,7 +151,7 @@ impl PresenceStorage for RedisStorage {
         .await
     }
 
-    async fn all(&self, channel: &ChannelAddress) -> anyhow::Result<Vec<Presence>> {
+    async fn get_all(&self, channel: &ChannelAddress) -> anyhow::Result<Vec<Presence>> {
         let mut redis = self.redis.clone();
 
         let hash: HashMap<String, String> = self
@@ -224,5 +229,45 @@ impl PresenceStorage for RedisStorage {
             .collect();
 
         Ok(missing)
+    }
+
+    async fn set_listeners_count(
+        &self,
+        channel: &ChannelAddress,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        let key = channel.listeners_key();
+        let mut redis = self.redis.clone();
+
+        let expiration = HashFieldExpirationOptions::default()
+            .set_expiration(SetExpiry::PX(self.presence_ttl_ms));
+
+        self.bounded(
+            &format!("HSETEX {key}"),
+            redis.hset_ex::<_, _, _, ()>(&key, &expiration, &[(&self.node_id, count)]),
+        )
+        .await
+    }
+
+    async fn get_listeners_count(&self, channel: &ChannelAddress) -> anyhow::Result<usize> {
+        let key = channel.listeners_key();
+        let mut redis = self.redis.clone();
+
+        // values only: the node ids naming the fields aren't needed for the sum
+        let counts: Vec<String> = self
+            .bounded(&format!("HVALS {key}"), redis.hvals(&key))
+            .await?;
+
+        let total = counts
+            .iter()
+            .filter_map(|count| {
+                count
+                    .parse::<usize>()
+                    .inspect_err(|e| warn!(%channel, %count, "skipping a listener count that isn't a number: {e}"))
+                    .ok()
+            })
+            .sum();
+
+        Ok(total)
     }
 }

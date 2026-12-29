@@ -7,7 +7,7 @@ use realtime::{
     auth::jwks,
     config::Config,
     nats,
-    server::{Bus, RedisStorage, Registry, WsServer},
+    server::{Bus, NodeId, RedisStorage, Registry, WsServer},
 };
 use serde_json::Value;
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
@@ -80,7 +80,11 @@ impl TestServer {
 
         let (nats, _) = nats::connect(&config.nats).await.unwrap();
         let nats_client = nats.clone();
-        let storage = Arc::new(RedisStorage::connect(config).await.unwrap());
+        let storage = Arc::new(
+            RedisStorage::connect(config, NodeId::random())
+                .await
+                .unwrap(),
+        );
         let bus = Bus::new(nats, &config.nats);
         let registry = Registry::new(bus, storage, config, shutdown.clone());
 

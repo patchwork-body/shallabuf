@@ -437,6 +437,141 @@ async fn presence_of_connection_that_left_is_not_written_back() {
     assert!(server.stored_presences(&canvas).await.is_empty());
 }
 
+/// Listener cap 1.
+const ONE_LISTENER: [(&str, &str); 1] = [("CHANNEL_MAX_LISTENERS", "1")];
+
+/// The `join_refused` of a join into a channel at its listener cap.
+fn channel_full(channel: &str) -> Message {
+    to_message(&ServerMessage::JoinRefused {
+        channel: channel.to_owned(),
+        code: JoinRefusal::LimitExceeded,
+        message: "channel has as many listeners as it holds".to_owned(),
+    })
+}
+
+#[tokio::test]
+async fn join_over_listener_cap_is_refused() {
+    let server = TestServer::start_with(&ONE_LISTENER).await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+    alice.join(CANVAS).await;
+
+    bob.send(to_message(&ClientMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+
+    assert_eq!(bob.next().await, channel_full(CANVAS));
+    // refused, not dropped: its other channels still work
+    bob.join("board:7").await;
+    bob.assert_nothing_more().await;
+}
+
+#[tokio::test]
+async fn listeners_on_other_nodes_count_against_cap() {
+    let server = TestServer::start_with(&ONE_LISTENER).await;
+    let mut ws = client(&server).await;
+
+    // another node's count, as it writes it
+    server
+        .redis()
+        .set_field(&format!("{CANVAS_SUBJECT}:listeners"), "other-node", "1")
+        .await;
+
+    ws.send(to_message(&ClientMessage::Join {
+        channel: CANVAS.to_owned(),
+    }))
+    .await;
+
+    assert_eq!(ws.next().await, channel_full(CANVAS));
+}
+
+#[tokio::test]
+async fn repeat_join_into_full_channel_is_joined() {
+    let server = TestServer::start_with(&ONE_LISTENER).await;
+    let mut ws = client(&server).await;
+    ws.join(CANVAS).await;
+
+    // a repeat join takes no slot
+    ws.join(CANVAS).await;
+
+    ws.assert_nothing_more().await;
+}
+
+/// The listener counts of the test app's channel `canvas`, every node's, smallest first,
+/// read from `ch.app.<canvas>:listeners`, e.g. `[2]` for two connections on the test node.
+async fn listeners_counts(server: &TestServer, canvas: &str) -> Vec<usize> {
+    let mut counts: Vec<usize> = server
+        .redis()
+        .hash(&format!("ch.app.{canvas}:listeners"))
+        .await
+        .into_values()
+        .map(|count| count.parse().unwrap())
+        .collect();
+
+    counts.sort_unstable();
+    counts
+}
+
+#[tokio::test]
+async fn listeners_count_follows_joins_and_leaves() {
+    let server = TestServer::start().await;
+    let mut alice = client(&server).await;
+    let mut bob = client(&server).await;
+
+    let canvas = alice.join(CANVAS).await;
+    assert_eq!(listeners_counts(&server, &canvas).await, [1]);
+
+    bob.join(CANVAS).await;
+    assert_eq!(listeners_counts(&server, &canvas).await, [2]);
+
+    // answered only once the count is stored
+    alice.leave(&canvas).await;
+    assert_eq!(listeners_counts(&server, &canvas).await, [1]);
+
+    bob.close().await;
+    timeout(LIMIT, async {
+        while listeners_counts(&server, &canvas).await != [0] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("closed connection still counted");
+}
+
+#[tokio::test]
+async fn listeners_count_outlives_its_ttl_while_node_follows_channel() {
+    let server = TestServer::start_with(&FAST_HEARTBEAT).await;
+    let mut ws = client(&server).await;
+    // a silent listener: counted, with no presence to renew
+    let canvas = ws.join(CANVAS).await;
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_eq!(listeners_counts(&server, &canvas).await, [1]);
+    let ttl = server.config.channel.heartbeat_ttl();
+    let ttls = server
+        .redis()
+        .field_ttls(&format!("ch.app.{canvas}:listeners"))
+        .await;
+    assert!(ttls.values().all(|left| *left <= ttl), "{ttls:?}");
+}
+
+#[tokio::test]
+async fn listeners_count_lost_from_redis_is_written_back() {
+    let server = TestServer::start_with(&FAST_HEARTBEAT).await;
+    let mut ws = client(&server).await;
+    let canvas = ws.join(CANVAS).await;
+
+    server.redis().flush().await;
+    assert!(listeners_counts(&server, &canvas).await.is_empty());
+
+    // the next heartbeat writes it again from the node's memory
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(listeners_counts(&server, &canvas).await, [1]);
+}
+
 #[tokio::test]
 async fn set_presence_message_sent_to_every_member_but_its_sender() {
     let server = TestServer::start().await;
@@ -638,7 +773,7 @@ async fn updates_queued_before_a_reply_come_before_it() {
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
 
-    // holds the node in reading the board's presences, while the canvas update waits in the outbox
+    // holds the node in joining the board, while the canvas update waits in the outbox
     server.redis().pause(Duration::from_secs(1)).await;
     ws.send(to_message(&ClientMessage::Join {
         channel: "board:7".to_owned(),
@@ -664,8 +799,8 @@ async fn updates_published_while_snapshot_is_read_follow_it() {
     alice.leave(&format!("{:022}", 0)).await;
     let mut bob = client(&server).await;
 
-    // holds the node's read of the snapshot, with bob already in the channel
-    server.redis().pause(Duration::from_secs(1)).await;
+    // holds the node's listener count write, and the snapshot read behind it, with bob already in the channel
+    server.redis().pause_writes(Duration::from_secs(1)).await;
     bob.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
@@ -694,8 +829,8 @@ async fn updates_overflowing_outbox_behind_snapshot_drop_connection() {
     let server = TestServer::start_with(&[("SERVER_MAX_OUTBOX_MESSAGES", "2")]).await;
     let mut ws = client(&server).await;
 
-    // holds the node's read of the snapshot, with the connection already in the channel
-    server.redis().pause(Duration::from_secs(1)).await;
+    // holds the node's listener count write, and the snapshot read behind it, with the connection already in the channel
+    server.redis().pause_writes(Duration::from_secs(1)).await;
     ws.send(to_message(&ClientMessage::Join {
         channel: CANVAS.to_owned(),
     }))
