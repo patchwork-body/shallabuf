@@ -34,6 +34,15 @@ pub enum ServerConfigError {
         peer_timeout: Duration,
         token_wait: Duration,
     },
+
+    #[error(
+        "SERVER_PEER_TIMEOUT_SECS ({peer_timeout:?}) must be more than SERVER_PING_INTERVAL_SECS ({ping_interval:?}) and SERVER_SEND_TIMEOUT_SECS ({send_timeout:?}) together"
+    )]
+    PeerTimeoutWithinPingAndSend {
+        peer_timeout: Duration,
+        ping_interval: Duration,
+        send_timeout: Duration,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +117,8 @@ pub struct ServerConfig {
 
     /// How long we allow an open connection to stay silent.
     /// More than twice `ping_interval`, so one lost pong doesn't drop a live client.
+    /// More than `ping_interval` and `send_timeout` together:
+    /// a ping due while a send stalls waits for that send.
     #[serde(
         rename = "peer_timeout_secs",
         deserialize_with = "cfg::deserialize_secs"
@@ -233,6 +244,21 @@ impl ServerConfig {
 
         Ok(())
     }
+
+    fn ensure_peer_timeout_spans_ping_and_send(&self) -> Result<(), ServerConfigError> {
+        let peer_timeout = self.peer_timeout();
+        let ping_interval = self.ping_interval();
+        let send_timeout = self.send_timeout();
+
+        match ping_interval.checked_add(send_timeout) {
+            Some(latest_ping) if peer_timeout > latest_ping => Ok(()),
+            _ => Err(ServerConfigError::PeerTimeoutWithinPingAndSend {
+                peer_timeout,
+                ping_interval,
+                send_timeout,
+            }),
+        }
+    }
 }
 
 impl Validate for ServerConfig {
@@ -242,6 +268,7 @@ impl Validate for ServerConfig {
         self.ensure_frame_fits_message()?;
         self.ensure_peer_timeout_spans_two_pings()?;
         self.ensure_peer_timeout_spans_one_token()?;
+        self.ensure_peer_timeout_spans_ping_and_send()?;
 
         Ok(())
     }
@@ -287,7 +314,7 @@ mod tests {
             ("SERVER_SEND_TIMEOUT_SECS", "0.25"),
             ("SERVER_CLOSE_TIMEOUT_SECS", "0.001"),
             ("SERVER_PING_INTERVAL_SECS", "0.1"),
-            ("SERVER_PEER_TIMEOUT_SECS", "0.25"),
+            ("SERVER_PEER_TIMEOUT_SECS", "0.5"),
         ])
         .unwrap();
 
@@ -296,7 +323,7 @@ mod tests {
         assert_eq!(config.send_timeout(), Duration::from_millis(250));
         assert_eq!(config.close_timeout(), Duration::from_millis(1));
         assert_eq!(config.ping_interval(), Duration::from_millis(100));
-        assert_eq!(config.peer_timeout(), Duration::from_millis(250));
+        assert_eq!(config.peer_timeout(), Duration::from_millis(500));
     }
 
     #[test]
@@ -547,6 +574,37 @@ mod tests {
     }
 
     #[test]
+    fn accepts_peer_timeout_longer_than_ping_interval_plus_send_timeout() {
+        create_config(&[
+            ("SERVER_PING_INTERVAL_SECS", "25"),
+            ("SERVER_SEND_TIMEOUT_SECS", "34"),
+            ("SERVER_PEER_TIMEOUT_SECS", "60"),
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_peer_timeout_less_than_or_equal_to_ping_interval_plus_send_timeout() {
+        for send_timeout in [35, 36] {
+            let err = create_config(&[
+                ("SERVER_PING_INTERVAL_SECS", "25"),
+                ("SERVER_SEND_TIMEOUT_SECS", &send_timeout.to_string()),
+                ("SERVER_PEER_TIMEOUT_SECS", "60"),
+            ])
+            .unwrap_err();
+
+            assert_eq!(
+                err.downcast_ref::<ServerConfigError>(),
+                Some(&ServerConfigError::PeerTimeoutWithinPingAndSend {
+                    peer_timeout: Duration::from_mins(1),
+                    ping_interval: Duration::from_secs(25),
+                    send_timeout: Duration::from_secs(send_timeout),
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn message_token_interval_is_one_second_over_the_rate() {
         let config = create_config(&[("SERVER_MAX_MESSAGES_PER_SEC", "20")]).unwrap();
 
@@ -567,6 +625,7 @@ mod tests {
         create_config(&[
             ("SERVER_MAX_MESSAGES_PER_SEC", "2"),
             ("SERVER_PING_INTERVAL_SECS", "0.1"),
+            ("SERVER_SEND_TIMEOUT_SECS", "0.5"),
             ("SERVER_PEER_TIMEOUT_SECS", "0.75"),
         ])
         .unwrap();

@@ -2113,8 +2113,9 @@ async fn stalled_rejection_does_not_block_shutdown() {
 }
 
 /// Pings every 100ms, drops a peer that has been silent for 300ms.
-const FAST_PINGS: [(&str, &str); 2] = [
+const FAST_PINGS: [(&str, &str); 3] = [
     ("SERVER_PING_INTERVAL_SECS", "0.1"),
+    ("SERVER_SEND_TIMEOUT_SECS", "0.15"),
     ("SERVER_PEER_TIMEOUT_SECS", "0.3"),
 ];
 
@@ -2215,6 +2216,54 @@ async fn client_not_answering_pings_is_dropped_after_peer_timeout() {
     .await;
 
     assert!(ended.is_ok(), "the silent client's stream never ended");
+}
+
+#[tokio::test]
+async fn client_pausing_within_send_timeout_gets_every_reply() {
+    // about 16 MiB, more than the socket buffers hold: the node's send stalls during the pause;
+    // fewer than the outbox holds, so the node never waits for room in it
+    const EXPECTED_REPLIES_COUNT: usize = 250;
+
+    let join_message = to_message(&ClientMessage::Join {
+        channel: name_filling_join(),
+    });
+
+    for (ping_interval, send_timeout, peer_timeout) in [("25", "10", "60"), ("0.5", "2", "3")] {
+        let server = TestServer::start_with(&[
+            ("SERVER_MAX_MESSAGE_BURST", "1000"),
+            ("SERVER_PING_INTERVAL_SECS", ping_interval),
+            ("SERVER_SEND_TIMEOUT_SECS", send_timeout),
+            ("SERVER_PEER_TIMEOUT_SECS", peer_timeout),
+        ])
+        .await;
+
+        let mut ws = server.connect().await.unwrap();
+        server.authenticate(&mut ws).await;
+
+        for _ in 0..EXPECTED_REPLIES_COUNT {
+            timeout(LIMIT, ws.send(join_message.clone()))
+                .await
+                .expect("the node stopped reading requests")
+                .unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // reading also answers the server's pings
+        let mut replies_count = 0;
+        while replies_count < EXPECTED_REPLIES_COUNT {
+            match timeout(LIMIT, ws.next()).await.expect("replies stalled") {
+                Some(Ok(Message::Text(_))) => replies_count += 1,
+                Some(Ok(Message::Ping(_))) => {}
+                _ => break,
+            }
+        }
+
+        assert_eq!(
+            replies_count, EXPECTED_REPLIES_COUNT,
+            "dropped with a ping every {ping_interval}s, a {send_timeout}s send timeout and a {peer_timeout}s peer timeout"
+        );
+    }
 }
 
 #[tokio::test]

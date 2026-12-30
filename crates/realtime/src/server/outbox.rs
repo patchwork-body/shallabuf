@@ -167,11 +167,18 @@ impl Outbox {
         Ok(serialized)
     }
 }
-
 fn serialize(msg: &ServerMessage) -> Result<Utf8Bytes, PushError> {
     serde_json::to_string(msg)
         .map(Utf8Bytes::from)
         .map_err(PushError::Unserializable)
+}
+
+/// How many messages are currently queued
+#[cfg(test)]
+impl Outbox {
+    pub(super) fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
 }
 
 #[cfg(test)]
