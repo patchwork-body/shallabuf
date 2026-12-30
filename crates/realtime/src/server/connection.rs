@@ -117,7 +117,7 @@ async fn reader_loop(
     auth_state: &mut AuthState,
     shutdown_token: CancellationToken,
 ) -> Exit {
-    let mut last_msg_received_at = Instant::now();
+    let mut peer_is_silent_since = Instant::now();
     let deadline = Instant::now() + config.waiting_room_timeout();
 
     // drops current connection
@@ -129,7 +129,7 @@ async fn reader_loop(
             () = drop_connection_token.cancelled() => {
                 break Exit::Drop(anyhow!("an update found the outbox full: the client reads too slowly"))
             }
-            () = tokio::time::sleep_until(last_msg_received_at + config.peer_timeout()) => {
+            () = tokio::time::sleep_until(peer_is_silent_since + config.peer_timeout()) => {
                 break Exit::Drop(anyhow!("peer timed out, no data or pong"))
             }
             () = tokio::time::sleep_until(match &*auth_state {
@@ -151,25 +151,30 @@ async fn reader_loop(
                 ),
             },
             incoming = reader.recv() => {
-                last_msg_received_at = Instant::now();
-
-                let msg = match incoming {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => continue, // ping/pong/close
+                match incoming {
+                    Ok(Some(msg)) => {
+                        let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox, &drop_connection_token);
+                        if let Err(exit) = router::route(msg, &mut ctx).await {
+                            break exit;
+                        }
+                    },
+                    Ok(None) => {}, // ping/pong/close
                     Err(exit) => break exit,
-                };
-
-                let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox, &drop_connection_token);
-                if let Err(exit) = router::route(msg, &mut ctx).await {
-                    break exit;
                 }
+
+                peer_is_silent_since = Instant::now();
             }
             Some(keys) = keyring.changed() => {
+                let started_at = Instant::now();
                 let mut ctx = Ctx::new(&mut *auth_state, keyring, registry, outbox, &drop_connection_token);
 
                 if let Err(e) = router::keys_changed(&mut ctx, &keys).await {
                     break e;
                 }
+
+                // compensate spent time on the key rotation,
+                // if it takes too long we shall not disconnect the client it isn't their fault
+                peer_is_silent_since += started_at.elapsed();
             }
         }
     }
