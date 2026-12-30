@@ -2267,6 +2267,72 @@ async fn client_pausing_within_send_timeout_gets_every_reply() {
 }
 
 #[tokio::test]
+async fn client_answering_pings_outlasts_request_longer_than_peer_timeout() {
+    let server = TestServer::start_with(&FAST_PINGS).await;
+    let request_time = server.config.server.peer_timeout() * 2;
+
+    let mut ws = server.connect().await.unwrap();
+    server.authenticate(&mut ws).await;
+
+    // To find a satisfing number of rounds we need to use the formula:
+    // M = (S / B) ^ N, or
+    // N = ln(M) / ln(S / B), or
+
+    //  where:
+    //  - N = number of rounds
+    //  - M = chance that the test misses the bug
+    //  - S = starting branches from which the pong wins (2)
+    //  - B = all branches in the select! (6)
+    //
+    //  2/6 could be simplified as 1/3
+    //
+    //  ┌────────┬─────────────────┬────────┐
+    //  │ N      │ (S / B) ^ N     │ M      │
+    //  ├────────┼─────────────────┼────────┤
+    //  │ 1      │ 1/3             │ 33%    │
+    //  ├────────┼─────────────────┼────────┤
+    //  │ 2      │ (1/3)^2 = 1/9   │ 11%    │
+    //  ├────────┼─────────────────┼────────┤
+    //  │ 3      │ (1/3)^3 = 1/27  │ 4%     │
+    //  ├────────┼─────────────────┼────────┤
+    //  │ 5      │ (1/3)^5 = 1/243 │ 0.4%   │
+    //  └────────┴─────────────────┴────────┘
+    //
+    // chance to miss the bug that less than 1% is good enough
+    for round in 0..5 {
+        // a `join` queries Redis, so it takes as long as the pause
+        // double the time a server waits for the pong
+        server.redis().pause(request_time).await;
+
+        ws.send(to_message(&ClientMessage::Join {
+            channel: format!("canvas:{round}"),
+        }))
+        .await
+        .unwrap();
+
+        // reading also answers the server's pings
+        let mut pings = 0;
+        let joined = timeout(LIMIT, async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Ping(_))) => pings += 1,
+                    Some(Ok(msg @ Message::Text(_))) => break msg,
+                    other => panic!("dropped in round {round} after {pings} pings: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no reply to `join`");
+
+        assert!(
+            joined.to_text().unwrap().contains(r#""joined""#),
+            "expected `joined`, got {joined:?}"
+        );
+        assert!(pings > 1, "the request was too short: {pings} pings");
+    }
+}
+
+#[tokio::test]
 async fn compression_is_never_negotiated() {
     let server = TestServer::start().await;
     let mut request = server.url().into_client_request().unwrap();
