@@ -177,6 +177,7 @@ async fn reader_loop(
 
 /// Sends whatever `inbox` holds to the socket, FIFO,
 /// with messages that are already waiting batched together by [`Inbox::next_frame`].
+/// A due ping goes out ahead of them.
 /// Ends only when a [`Writer::send`] call fails.
 async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static ServerConfig) -> Exit {
     let period = config.ping_interval();
@@ -185,6 +186,9 @@ async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static Ser
 
     loop {
         tokio::select! {
+            // prioritize pings over inbox
+            biased;
+
             // pings keep a silent connection alive:
             // the peer's pongs work as a heartbeat in `reader_loop`
             _ = ping_interval.tick() => {
@@ -197,6 +201,122 @@ async fn writer_loop(writer: &mut Writer, mut inbox: Inbox, config: &'static Ser
                     break Exit::from(e);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use cfg::load_config;
+    use futures_util::StreamExt;
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+    use tokio_util::sync::CancellationToken;
+
+    use super::writer_loop;
+    use crate::{
+        config::ServerConfig,
+        server::{outbox, transport::Transport},
+    };
+
+    /// Messages of 60 KiB each, about 15 MiB in all: more than the socket buffers hold.
+    const MESSAGES: usize = 256;
+    const MESSAGE_BYTES: usize = 60 * 1024;
+
+    /// How many messages reach the client between a ping falling due during a stalled send and the ping itself,
+    /// past the ones already sent by then.
+    async fn messages_ahead_of_due_ping(config: &'static ServerConfig) -> usize {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (client, server) = tokio::join!(
+            async {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                tokio_tungstenite::client_async(format!("ws://{addr}"), stream)
+                    .await
+                    .unwrap()
+            },
+            async {
+                let (stream, _) = listener.accept().await.unwrap();
+                Transport::accept(stream, config, CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            },
+        );
+        let (mut client, _) = client;
+        let (_reader, mut writer) = server;
+
+        // two messages don't fit in one frame, so each goes out alone
+        let (outbox, inbox) = outbox::channel(
+            MESSAGES,
+            config.max_outgoing_message_bytes(),
+            config.send_timeout(),
+        );
+        let text = Utf8Bytes::from("x".repeat(MESSAGE_BYTES));
+        for _ in 0..MESSAGES {
+            outbox.try_send_serialized(text.clone()).unwrap();
+        }
+
+        let mut writer_loop = std::pin::pin!(writer_loop(&mut writer, inbox, config));
+
+        // nobody reads: the socket buffers fill, and a send stalls
+        assert!(
+            timeout(Duration::from_millis(200), &mut writer_loop)
+                .await
+                .is_err(),
+            "the writer ended"
+        );
+        assert!(outbox.queued() > 0, "no send stalled");
+
+        // the inbox takes one message ahead of the frame being sent, to see if they fit together
+        let sent = MESSAGES - outbox.queued() - 1;
+
+        // the clock moves without the writer running, then runs on its own again:
+        // a paused clock would jump to the send timeout as soon as the test waits for the socket
+        tokio::time::pause();
+        tokio::time::advance(config.ping_interval()).await;
+        tokio::time::resume();
+
+        let received = async {
+            let mut received = 0;
+
+            loop {
+                match client.next().await.unwrap().unwrap() {
+                    Message::Text(_) => received += 1,
+                    Message::Ping(_) => break received,
+                    other => panic!("expected a message or a ping, got {other:?}"),
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = writer_loop => panic!("the writer ended"),
+            received = received => received - sent,
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_due_during_stalled_send_goes_out_right_after_it() {
+        let config: &'static ServerConfig = Box::leak(Box::new(
+            testkit::with_test_env!(&[("SERVER_PING_INTERVAL_SECS", "1")], || load_config(
+                "SERVER"
+            ))
+            .unwrap(),
+        ));
+
+        // a ping picked at random would go first about half of the time
+        for round in 0..10 {
+            assert_eq!(
+                messages_ahead_of_due_ping(config).await,
+                0,
+                "messages went out ahead of the ping in round {round}"
+            );
         }
     }
 }
