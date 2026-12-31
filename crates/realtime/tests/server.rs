@@ -31,7 +31,14 @@ const CANVAS: &str = "canvas:42";
 const CANVAS_ID: &str = "T0nMGF0mGukMGIjoa3GBYQ";
 const CANVAS_SUBJECT: &str = "ch.app.T0nMGF0mGukMGIjoa3GBYQ";
 
-/// The longest channel name a `join` carries within the default 64 KiB message limit.
+/// Large enough for a few replies to fill the socket buffers of a client that doesn't read,
+/// before the message rate limit slows the client down.
+const LARGE_MESSAGES: [(&str, &str); 2] = [
+    ("SERVER_MAX_FRAME_KIB", "64"),
+    ("SERVER_MAX_MESSAGE_KIB", "64"),
+];
+
+/// The longest channel name a `join` carries within the message limit of `LARGE_MESSAGES`.
 fn name_filling_join() -> String {
     let envelope = to_message(&ClientMessage::Join {
         channel: String::new(),
@@ -328,7 +335,10 @@ async fn reader_that_stops_reading_is_dropped_once_outbox_is_full() {
     // far more than the socket buffers and a 2-message outbox take: about 30 MiB in all
     const UPDATES: usize = 500;
 
-    let server = TestServer::start_with(&[("SERVER_MAX_OUTBOX_MESSAGES", "2")]).await;
+    let [max_frame, max_message] = LARGE_MESSAGES;
+    let server =
+        TestServer::start_with(&[max_frame, max_message, ("SERVER_MAX_OUTBOX_MESSAGES", "2")])
+            .await;
     let mut ws = client(&server).await;
     ws.join(CANVAS).await;
 
@@ -1657,7 +1667,7 @@ async fn join_over_name_limit_is_refused_and_other_channels_keep_working() {
 
 #[tokio::test]
 async fn join_at_message_limit_is_refused_as_too_long() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_with(&LARGE_MESSAGES).await;
     let mut ws = client(&server).await;
 
     let name = name_filling_join();
@@ -1800,7 +1810,7 @@ async fn stalled_handshake_is_dropped_after_timeout() {
 
 #[tokio::test]
 async fn non_reading_client_does_not_block_shutdown() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_with(&LARGE_MESSAGES).await;
     let mut ws = server.connect().await.unwrap();
     server.authenticate(&mut ws).await;
 
@@ -1837,10 +1847,13 @@ async fn non_reading_client_does_not_block_shutdown() {
 #[tokio::test]
 async fn non_reading_client_is_dropped_after_send_timeout() {
     let send_timeout = Duration::from_millis(500);
-    let server = TestServer::start_with(&[(
-        "SERVER_SEND_TIMEOUT_SECS",
-        &send_timeout.as_secs_f64().to_string(),
-    )])
+    let send_timeout_secs = send_timeout.as_secs_f64().to_string();
+    let [max_frame, max_message] = LARGE_MESSAGES;
+    let server = TestServer::start_with(&[
+        max_frame,
+        max_message,
+        ("SERVER_SEND_TIMEOUT_SECS", &send_timeout_secs),
+    ])
     .await;
 
     let mut ws = server.connect().await.unwrap();
@@ -1886,7 +1899,7 @@ async fn non_reading_client_is_dropped_after_send_timeout() {
 
 #[tokio::test]
 async fn new_connections_are_refused_while_draining() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_with(&LARGE_MESSAGES).await;
 
     // hold the drain open: a client that stops reading makes its close frame wait `close_timeout`
     let mut ws = server.connect().await.unwrap();
@@ -2229,7 +2242,10 @@ async fn client_pausing_within_send_timeout_gets_every_reply() {
     });
 
     for (ping_interval, send_timeout, peer_timeout) in [("25", "10", "60"), ("0.5", "2", "3")] {
+        let [max_frame, max_message] = LARGE_MESSAGES;
         let server = TestServer::start_with(&[
+            max_frame,
+            max_message,
             ("SERVER_MAX_MESSAGE_BURST", "1000"),
             ("SERVER_PING_INTERVAL_SECS", ping_interval),
             ("SERVER_SEND_TIMEOUT_SECS", send_timeout),

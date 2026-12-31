@@ -95,7 +95,10 @@ impl Transport {
         config: &'static ServerConfig,
         shutdown_token: CancellationToken,
     ) -> anyhow::Result<Option<(Reader, Writer)>> {
+        // tungstenite allocates the read buffer for every connection up front, 128 KiB by default:
+        // one frame's worth is enough, and a larger buffer would sit mostly unused
         let ws_config = WebSocketConfig::default()
+            .read_buffer_size(config.max_frame_bytes())
             .max_frame_size(Some(config.max_frame_bytes()))
             .max_message_size(Some(config.max_message_bytes()));
 

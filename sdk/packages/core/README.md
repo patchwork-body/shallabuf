@@ -43,7 +43,7 @@ the client sends everything once a connection is open.
 | `disconnectTimeoutMs` | 5000    | How long `disconnect` waits for the service to answer its close.                          |
 | `batchWaitMs`         | 10      | How long messages wait for more before they're sent; each new one starts the wait again.  |
 | `maxBatchWaitMs`      | 50      | How long the oldest message waits at most, however many keep coming.                      |
-| `maxMessageBytes`     | 65536   | The most bytes one WebSocket message holds; more waiting are sent at once, in several.    |
+| `maxMessageBytes`     | 16384   | The most bytes one WebSocket message holds; more waiting are sent at once, in several.    |
 
 `createClient` throws a `TypeError` for a timing that can't work:
 one that isn't a positive number, or a `batchWaitMs` over `maxBatchWaitMs`.

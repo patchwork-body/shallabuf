@@ -11,7 +11,7 @@ export type OutboxOptions = {
 
 export const MAX_BATCH_WAIT_MS = 50;
 export const BATCH_WAIT_MS = MAX_BATCH_WAIT_MS / 5;
-export const MAX_MESSAGE_BYTES = 64 * 1024;
+export const MAX_MESSAGE_BYTES = 16 * 1024;
 
 /** Hands one batch to the connection, or returns `false` to refuse it. */
 type Send = (batch: string) => boolean;

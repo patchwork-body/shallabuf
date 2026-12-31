@@ -309,9 +309,13 @@ mod tests {
     #[tokio::test]
     async fn ping_due_during_stalled_send_goes_out_right_after_it() {
         let config: &'static ServerConfig = Box::leak(Box::new(
-            testkit::with_test_env!(&[("SERVER_PING_INTERVAL_SECS", "1")], || load_config(
-                "SERVER"
-            ))
+            testkit::with_test_env!(
+                &[
+                    ("SERVER_MAX_MESSAGE_KIB", "64"),
+                    ("SERVER_PING_INTERVAL_SECS", "1"),
+                ],
+                || load_config("SERVER")
+            )
             .unwrap(),
         ));
 

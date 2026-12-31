@@ -381,3 +381,20 @@ The forces:
 - **Intermediate presences can be skipped.**
   A client can combine several local changes into one `presence_set` with the latest full value.
   Sending only the last patch could lose changes to other fields.
+
+## References
+
+- Paul Hoffman and James M. Snell — [*RFC 7396: JSON Merge Patch*](https://www.rfc-editor.org/rfc/rfc7396#section-2), §2, 2014.
+  The merge algorithm behind `presence_patch` and `presence_patched`:
+  `null` removes a field, and a patch to a missing target starts from an empty object, as in rule 10.
+- Werner Vogels — [*Eventually Consistent - Revisited*](https://www.allthingsdistributed.com/2008/12/eventually_consistent.html), All Things Distributed, 2008.
+  Names the guarantees behind rules 8 and 9:
+  eventual consistency, where all readers end up with the last value once updates stop,
+  and monotonic reads, where a reader never sees an older value after a newer one.
+- Yjs — [*Awareness*](https://docs.yjs.dev/api/about-awareness).
+  A similar model built as a CRDT:
+  each client owns one schemaless JSON object, versioned by an increasing clock.
+- Ian Fette and Alexey Melnikov — [*RFC 6455: The WebSocket Protocol*](https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1), §7.4.1, 2011.
+  Defines close code `1003`: an endpoint received a type of data it cannot accept.
+- Simon Josefsson — [*RFC 4648: The Base16, Base32, and Base64 Data Encodings*](https://www.rfc-editor.org/rfc/rfc4648#section-5), §5, 2006.
+  The base64url alphabet that channel ids use.

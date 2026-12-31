@@ -1158,7 +1158,7 @@ describe("presences", () => {
     await client.connect();
     await expect.poll(() => channel.id).not.toBeNull();
     own.set({ x: 1 });
-    // Over the stack's 4 KiB presence ceiling, within its 64 KiB message limit: refused, and the connection carries on.
+    // Over the stack's 4 KiB presence ceiling, within its 16 KiB message limit: refused, and the connection carries on.
     own.set({ pad: "x".repeat(8 * 1024) });
 
     await expect.poll(() => heard).toEqual([[{ x: 1 }, "limit_exceeded"]]);
@@ -1182,7 +1182,7 @@ describe("presences", () => {
 
     await client.connect();
     await expect.poll(() => channel.id).not.toBeNull();
-    // Over the service's 64 KiB message limit: the client sends it anyway, and the service refuses it.
+    // Over the service's 16 KiB message limit: the client sends it anyway, and the service refuses it.
     channel.presences.own.set({ pad: "x".repeat(70 * 1024) });
 
     await expect.poll(() => client.status).toBe("closed");
